@@ -19,9 +19,10 @@ showed in that window.
 That watchability is the demo: `tools/demo_cluster.sh` up, the debug client on a corner screen, and the
 system introduces itself. What it cannot say yet is in parentheses all over this
 file (and consolidated in **What is missing**): it has never run on more than one machine (every number
-here is loopback), the login is a stub that accepts every password (and must never ship), the observer
-feed travels in clear over the wire, and the cluster does not publish per-player latency — a viewer
-measures its own probe, not a client's.
+here is loopback, including the stress test that GitHub Actions runs on every push), the observer feed
+travels in clear over the wire, and the cluster does not publish per-player latency — a viewer measures
+its own probe, not a client's. The login is real now (`login_node`: scrypt accounts, and the session it
+issues is the identity every zone enforces); `tools/fake_login_api` stays for tests only.
 
 ---
 
@@ -67,6 +68,23 @@ node (the one holding the *lease*), and its neighbours project it as a ghost in 
   guild economy): the same one-owner rule, outside of space.
 - **Anti-cheat by module** — validation uses the project's rules module (`validateMove`), not a fixed
   formula in the core.
+- **Perception, not broadcast** — `include/dgs/perception.h`: a client is sent what it can SEE; what it
+  can only HEAR arrives as anonymous sound points snapped to a cell (`PKT_SOUND_POINTS`), never as the
+  entity, and what drops out of reach is announced once with `PKT_ENTITY_GONE`. A wall or an unscanned
+  ship is not on the client's wire at all, so a wallhack has nothing to read.
+- **Groups as one ownership unit** — `include/dgs/group.h`: objects JOINed together (a truck and its
+  parts) are owned, simulated and handed off as ONE (`PKT_GROUP_HANDOFF`, routed by the root's chunk,
+  up to `MAX_GROUP_MEMBERS`). Verbs `JOIN / SPLIT / CONTROL / RELEASE`. Nothing is "inside" anything:
+  parts are components of the group.
+- **Identity on every datagram** — with `DGS_UDP_MASTER` set, each session seals with its own key
+  (HMAC of the master and the session id, which IS the account uuid), and the zone binds each uplink to
+  the session that sealed it: a player can only speak for its own entity. TCP player ports take a signed
+  ticket (`include/dgs/ticket.h`, `PKT_PLAYER_AUTH`).
+- **Real login** — `login_node` (HTTPS, port 24443): scrypt-hashed accounts, per-IP and per-account
+  throttling, and a login response carrying the session, its UDP key, the group key and the world clock.
+- **Metrics everywhere** — every node serves Prometheus text (`include/dgs/metrics.h`, port 9464),
+  including one histogram per phase of the zone tick (`dgs_zone_phase_{udp,val,head,sim,xfer,bcast,rest}_ms`)
+  so "the tick is slow" comes with "and it is THIS part". Prometheus, Grafana and Falco in `k8s/`.
 
 ---
 
@@ -80,7 +98,8 @@ node (the one holding the *lease*), and its neighbours project it as a ghost in 
 | `persistance_node` | TCP | 24429 | MongoDB entity state (upsert + read-back), asynchronous CSV log |
 | `social_node` | TCP | 24430 · players 24440 | Non-spatial plane: guilds, friends, bans, chat |
 | `world_node` | TCP | 24431 · players 24441 | The world clock: one time for every zone and client (next: the slow world state — weather, sea state, terrain edit log) |
-| `client_node` | HTTP + TCP + UDP | — | Login API → zone discovery → game |
+| `login_node` | HTTPS | 24443 | Accounts (scrypt), throttling, session + UDP keys + ticket for the player ports |
+| `DGS::Client` (`src/client.cpp`, a library) | HTTPS + TCP + UDP | — | What a game links: login → zone discovery → game |
 
 "players" = the node's PLAYER port (`include/dgs/player_listener.h`): what game clients connect to —
 server-authenticated TLS, a fixed packet list. The other ports are node-only. (Every port moved from
@@ -120,7 +139,8 @@ dgs/
 │   ├── validador_node.cpp
 │   ├── persistance_node.cpp
 │   ├── social_node.cpp
-│   └── client_node.cpp
+│   ├── world_node.cpp
+│   └── login_node.cpp
 ├── src/
 │   ├── packet.cpp
 │   └── network.cpp
@@ -155,8 +175,10 @@ dgs/
 ├── tools/
 │   ├── dgs_cli.cpp        # CLI: run/install/up/down/status/logs
 │   ├── load_zone.cpp      # How many players one zone holds, and what gives way first
-│   └── demo_player.cpp    # A crowd walking around, so the viewer has something to show
-├── views/
+│   ├── demo_player.cpp    # A crowd walking around, so the viewer has something to show
+│   ├── fill_world.cpp     # N players against a live head (per-session keys, crossers, payload)
+│   ├── stress/            # stress_cluster.py: the cluster + ramp that GitHub Actions runs
+│   └── ci_test_summary.py # CTest JUnit -> job summary + annotations of failed tests
 ├── terraform/
 │   ├── main.tf
 │   └── modules/{network,k8s,mongodb,zone_node,validador,social}/
@@ -168,6 +190,10 @@ dgs/
 │   ├── zone-node/         # Deployment + Service + HPA
 │   ├── validador/
 │   ├── persistence/
+│   ├── login/ social/ world/
+│   ├── monitoring/        # Prometheus, Grafana, alert rules
+│   ├── security/          # Falco rules
+│   ├── policies/ network/ tls/   # Kyverno, NetworkPolicies, cert-manager
 │   └── deploy.sh
 └── third_party/
 ```
@@ -1344,6 +1370,35 @@ bad measurement is worth more as a correction than as a deletion.
 
 ---
 
+## Stress testing in CI
+
+`tools/stress/stress_cluster.py` starts a real cluster — head, N zones in a row on X, validator, world,
+per-session UDP keys on — and drives it with `fill_world` processes (128 players each), **every player
+crossing zone borders** at 150 m/s. For each stage it reports handoffs acknowledged, crossings, players
+still in the world (each one checks its OWN echo, so a lost player is a real loss and not a duplicate
+hiding it), the zone tick p99, the share of ticks over the 16.7 ms budget, the slowest tick phase and
+whether the generator kept its rate (a harness-bound row says nothing about the cluster).
+
+| Workflow | When | What |
+|---|---|---|
+| `.github/workflows/stress.yml` | every push to `main`, nightly, by hand | ramp doubling until the first limit; two scenarios in parallel: **worst-case** (4 zones, everybody sees everybody) and **realistic** (8 zones × 200 m, 200 m interest radius) |
+| `.github/workflows/stress-curve.yml` | by hand | fixed stages (default `50,200,2000,20000,200000`), every stage measured (`--keep-going`), payload per update (`--data-bytes`, default 1 KB) |
+
+It fails only on correctness — a dead node, lost players, no handoff while crossing — and reports
+capacity instead of enforcing it. On a 12-core laptop (all loopback): worst case 64 players clean,
+realistic 128 players crossing with 128/128 kept and 0.01 % ticks over budget; with 1 KB of payload the
+curve bends between 50 and 200. Past a few hundred players one box runs out (loopback packets per
+second, sockets): those stages measure the MACHINE, and a stage that cannot get its sockets is recorded
+as "does not fit", not run. 20 000 players need the cluster distributed and the generators elsewhere.
+
+Writing it found real bugs, each fixed and each measured by the per-phase histograms: the zone read ONE
+message from the head per tick (handoff acks piled up, retries looped) and one validator verdict per
+tick; a blocking UDP receive turned "drain the queue" into "follow the traffic" (UDP phase p99 33 → 2 ms);
+the whole N×M broadcast went out in one tick and its snapshot was re-sealed every tick (now built once
+per period, spread over the ticks and sent with `sendmmsg`); ghost deltas at 60 Hz for clients that
+look 10 times a second; `ValidateRequest` carried the raw 4.2 KB struct; and a zone re-adopted players
+it had just handed off (6 handoffs per crossing → 1).
+
 ## Watching it run
 
 The picture is drawn by the ENGINE, not by this repo: any Haruka game started with
@@ -1581,13 +1636,10 @@ What they found, in the order they found it — each one is now a test:
 
 Written down because a list of what is not there is worth more than a list of what is:
 
-- **There is no REAL login API.** `Client::connect` does a `POST /api/auth/login` and refuses to go
-  further on anything but a 200 — before it asks the head for a zone. Grep the repository: that path
-  appears in the client, in the tests that fake it in-process, and in `tools/fake_login_api`, which is a
-  development stub that **accepts every password**, is in no manifest, and must never be deployed. What
-  the endpoint has to *do* is now settled and exercised — it hands out the group key and a per-session
-  UDP key, and the client adopts both — but nothing authenticates anybody, and the token it returns is
-  still ignored downstream.
+- **The login does not hand out the CA, and the player ports have no per-connection rate limit.**
+  `login_node` authenticates for real now, but a client still has to be given the cluster's CA some
+  other way to verify the player ports, and a connection that floods a player port is bounded only by
+  the packet list, not by a rate.
 - **Nothing has anything to put in `sendInventory` yet.** The path exists end to end now
   (`Haruka::Network::sendInventory` → `Application` → `Client`) and the zone keeps what it is sent, but
   no game serialises a backpack into it, so the blob is always empty.
@@ -1612,11 +1664,6 @@ Written down because a list of what is not there is worth more than a list of wh
   Under the full test suite: 8 of 20. Nothing in the system compensates for it, and a player on a
   jittery connection is punished for their link rather than for their speed. Flooring `dt` at the tick
   interval, or trusting a client timestamp bounded by the server's, would both work; neither is done.
-- **With mutual TLS on, a PLAYER cannot reach the head.** The head's port serves nodes and players
-  alike, and mutual TLS demands a certificate from the cluster CA from whoever connects. Nodes get one
-  from cert-manager; a player's client has none, and the login API that would issue a short-lived one
-  per session does not exist (see the login item above). The fix is a second, server-auth-only
-  listener for players — not written.
 - **The TLS handshake is still synchronous inside `accept()`.** Bounded (`DGS_TLS_HANDSHAKE_MS`, 5 s),
   but a peer that opens a TCP connection and never starts the handshake still costs a node's loop up to
   that long, once per connection. The frame reads no longer block (see *Attacking it on purpose*); the
@@ -1633,9 +1680,15 @@ Written down because a list of what is not there is worth more than a list of wh
 - **It has never run on more than one machine.** Every number here is loopback on one box. The k8s and
   terraform manifests are checked statically (Trivy, Kubescape, Kyverno offline) but have not been
   exercised against a real cluster, and the Terraform has never met an AWS account.
-- **CI has still never run on GitHub** as of this writing: everything in `.github/workflows/` was run
-  locally step by step and linted with actionlint, which is not the same thing. Image signing (Cosign
-  keyless) and its admission policy can only be proved on a real `main` push.
+- **The TLS and TSan CI jobs are red** (29-11-2026): every other job passes on GitHub — build and
+  tests, ASan, images (built, scanned, pushed and Cosign-signed on `main`), Security, stress, CodeQL —
+  but these two fail on the runner (Ubuntu 22.04, gcc 11, OpenSSL 3.0) and pass locally (TLS) or
+  cannot be built locally (TSan). The test steps now publish each failed test and its sanitizer
+  verdict as job ANNOTATIONS, so the next run says which one without a login to read the log.
+- **Groups hand off at most `MAX_GROUP_MEMBERS` (8) objects** — a bigger assembly does not move as one.
+- **One head.** Every handoff and zone query goes through a single, single-threaded head; with
+  thousands of players crossing borders it is the next thing to give. Several heads, and how they
+  split the world, are not designed.
 
 ---
 

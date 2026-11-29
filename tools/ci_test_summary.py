@@ -36,6 +36,9 @@ RE_SUMMARY = re.compile(r"^==\s*[^:\n]+:\s*(\d+)\s+OK\s*\S?\s*(\d+)\s+FAILED\s*=
 RE_CHECKS  = re.compile(r"(\d+)\s+checks?,\s*(\d+)\s+failures?", re.M)
 RE_OK_MARK = re.compile(r"^\s*\[ok\]", re.M)
 RE_FAIL_MK = re.compile(r"^\s*\[FAIL\]\s*(.*)$", re.M)
+# A sanitizer's one-line verdict ("SUMMARY: ThreadSanitizer: data race src/x.cpp:12 in f"): from ANY
+# process the test started (the nodes inherit its stderr), so it names the line that raced.
+RE_SAN     = re.compile(r"^SUMMARY: (\w+Sanitizer: .*)$", re.M)
 # ⚠️ SPACES AND TABS, NOT `\s`. With `\s*` before the unit, the newline counted as space and the unit
 # swallowed the WHOLE next line: a metric with no unit came out in the summary as
 # "0 METRIC dropped_datagrams_clean 0". Seen on the first real run (`net_degraded`), not in the
@@ -86,6 +89,8 @@ def parse(xml_text):
             "secs": secs,
             "checks": checks_of(out),
             "fails": [f.strip() for f in RE_FAIL_MK.findall(out) if f.strip()],
+            "sanitizer": sorted(set(x.strip() for x in RE_SAN.findall(out))),
+            "why": (tc.find("failure").get("message") or "") if tc.find("failure") is not None else "",
             "metrics": [(k, v, u.strip()) for k, v, u in RE_METRIC.findall(out)],
             "truncated": bool(RE_TRUNC.search(out)),
         })
@@ -263,11 +268,33 @@ METRIC dropped_datagrams_clean 6
     return 1 if case.bad else 0
 
 
+def annotations(tests, title):
+    """One `::error::` workflow command per failed test: its failed checks and sanitizer verdicts.
+
+    ⚠️ WHY THIS EXISTS: a job's LOG is readable only when signed in to GitHub, but its ANNOTATIONS are
+    public (the check-runs API and the run's page). "tls failed" with no way to see WHICH test left the
+    failure unreproducible from outside; the annotation carries the name and the line."""
+    def esc(t):
+        return t.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    lines = []
+    for t in tests:
+        if not t["failed"]:
+            continue
+        body = [f"{t['name']} FAILED" + (f" ({t['why']})" if t["why"] else "") + f" after {t['secs']:.1f}s"]
+        body += ["[FAIL] " + f for f in t["fails"][:8]]
+        body += t["sanitizer"][:6]
+        prop = esc(f"{title} · {t['name']}").replace(":", "%3A").replace(",", "%2C")   # property values escape these too
+        lines.append(f"::error title={prop}::{esc(chr(10).join(body))}")
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("junit", nargs="?", help="XML from `ctest --output-junit`")
     ap.add_argument("--title", default="Tests")
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--annotations", action="store_true",
+                    help="print GitHub `::error::` commands for the failed tests instead of markdown")
     a = ap.parse_args()
     if a.selftest:
         return selftest()
@@ -282,7 +309,8 @@ def main():
         sys.stdout.write("## %s\n\n⚠️ could not read `%s`: %s\n" % (a.title, a.junit, e))
         return 0
     try:
-        sys.stdout.write(render(parse(xml), a.title))
+        tests = parse(xml)
+        sys.stdout.write(annotations(tests, a.title) if a.annotations else render(tests, a.title))
     except ET.ParseError as e:
         sys.stdout.write("## %s\n\n⚠️ CTest's XML cannot be read: %s\n" % (a.title, e))
     return 0

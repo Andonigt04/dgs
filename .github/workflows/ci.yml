@@ -89,7 +89,14 @@ jobs:
           MONGO_HOST: "127.0.0.1"
           MONGO_PORT: "27017"
           LD_LIBRARY_PATH: ${{ env.MONGOCXX_PREFIX }}/lib
-        run: ctest --test-dir build --output-on-failure
+        run: ctest --test-dir build --output-on-failure --output-junit ctest.xml --test-output-size-passed 65536 --test-output-size-failed 262144
+
+      # Which test failed and why, as ANNOTATIONS: the log needs a GitHub login, annotations do not.
+      - name: Report (Tests)
+        if: always()
+        run: |
+          python3 tools/ci_test_summary.py build/ctest.xml --title "Tests" >> "$GITHUB_STEP_SUMMARY"
+          python3 tools/ci_test_summary.py build/ctest.xml --title "Tests" --annotations
 
   # ── AddressSanitizer + UBSan over the whole suite, nodes included ───────────────────────────────
   asan:
@@ -118,11 +125,15 @@ jobs:
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1:log_path=/tmp/san/ubsan
         run: |
           mkdir -p /tmp/san
-          ctest --test-dir build-asan --output-on-failure
+          ctest --test-dir build-asan --output-on-failure --output-junit ctest.xml --test-output-size-passed 65536 --test-output-size-failed 262144
       - name: Fail on any sanitizer report from any process
         if: always()
         run: |
+          python3 tools/ci_test_summary.py build-asan/ctest.xml --title "ASan" >> "$GITHUB_STEP_SUMMARY" || true
+          python3 tools/ci_test_summary.py build-asan/ctest.xml --title "ASan" --annotations || true
           if ls /tmp/san/* >/dev/null 2>&1; then
+            # The reports live in files (log_path), not in the test output: annotate their verdicts too.
+            grep -h '^SUMMARY:' /tmp/san/* | sort -u | head -10 | sed 's/^/::error title=ASan report::/'
             for f in /tmp/san/*; do echo "=== $f"; cat "$f"; done
             exit 1
           fi
@@ -150,7 +161,14 @@ jobs:
       # `unique_lock` + `cv.wait_for` with no bug in them and gcc 11's TSan still reports a "double
       # lock"; 5/5 runs on gcc 11, 0/6 on gcc 16. Run alone, `client_handoff_e2e` comes back 8 OK.
       - name: Test under TSan
-        run: ctest --test-dir build-tsan --output-on-failure -E '^client_(e2e|handoff_e2e|world_e2e)$'
+        run: ctest --test-dir build-tsan --output-on-failure --output-junit ctest.xml --test-output-size-passed 65536 --test-output-size-failed 262144 -E '^client_(e2e|handoff_e2e|world_e2e)$'
+
+      # Which test failed and why, as ANNOTATIONS: the log needs a GitHub login, annotations do not.
+      - name: Report (TSan)
+        if: always()
+        run: |
+          python3 tools/ci_test_summary.py build-tsan/ctest.xml --title "TSan" >> "$GITHUB_STEP_SUMMARY"
+          python3 tools/ci_test_summary.py build-tsan/ctest.xml --title "TSan" --annotations
 
   # ── The whole suite with mutual TLS ON ──────────────────────────────────────────────────────────
   # The suite above runs with TLS off, so for a long time nobody knew what TLS broke: the first run with
@@ -181,7 +199,14 @@ jobs:
           DGS_TLS_CERT: /tmp/dgs-tls/node.crt
           DGS_TLS_KEY: /tmp/dgs-tls/node.key
           DGS_TLS_CA: /tmp/dgs-tls/ca.crt
-        run: ctest --test-dir build --output-on-failure -E '^socket_framing$'
+        run: ctest --test-dir build --output-on-failure --output-junit ctest.xml --test-output-size-passed 65536 --test-output-size-failed 262144 -E '^socket_framing$'
+
+      # Which test failed and why, as ANNOTATIONS: the log needs a GitHub login, annotations do not.
+      - name: Report (TLS)
+        if: always()
+        run: |
+          python3 tools/ci_test_summary.py build/ctest.xml --title "TLS" >> "$GITHUB_STEP_SUMMARY"
+          python3 tools/ci_test_summary.py build/ctest.xml --title "TLS" --annotations
 
   # ── Images: build, scan, and (on main) sign ─────────────────────────────────────────────────────
   images:
