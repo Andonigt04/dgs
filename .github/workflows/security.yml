@@ -87,8 +87,8 @@ jobs:
           # 200 s × 3 targets ≈ 10 min per pull request; 60 s each on a plain push.
           t=60; [ "${{ github.event_name }}" = pull_request ] && t=200
           [ "${{ github.event_name }}" = schedule ] && t=1200
-          cd build-fuzz
-          ./fuzz_${{ matrix.target }} -max_total_time=$t -max_len=8192 -print_final_stats=1 \
+          cd build-fuzz || exit 1
+          ./fuzz_${{ matrix.target }} -max_total_time="$t" -max_len=8192 -print_final_stats=1 \
             -artifact_prefix=./crash- fuzz-corpus/${{ matrix.target }}
       - name: Save corpus
         if: always()

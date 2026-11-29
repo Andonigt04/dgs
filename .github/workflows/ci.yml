@@ -63,14 +63,14 @@ jobs:
         # CI compiles the same one, not a nearby guess. It downloads its own C driver (1.28.0) —
         # installing libmongoc-dev from apt does nothing, it is ignored.
         run: |
-          git clone --depth 1 --branch r${MONGOCXX_VERSION} https://github.com/mongodb/mongo-cxx-driver.git
+          git clone --depth 1 --branch "r${MONGOCXX_VERSION}" https://github.com/mongodb/mongo-cxx-driver.git
           cmake -S mongo-cxx-driver -B mongo-cxx-driver/build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=${MONGOCXX_PREFIX} \
-            -DBUILD_SHARED_LIBS=ON -DENABLE_TESTS=OFF -DBUILD_VERSION=${MONGOCXX_VERSION}
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="${MONGOCXX_PREFIX}" \
+            -DBUILD_SHARED_LIBS=ON -DENABLE_TESTS=OFF -DBUILD_VERSION="${MONGOCXX_VERSION}"
           sudo cmake --build mongo-cxx-driver/build --target install
 
       - name: Configure
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=${MONGOCXX_PREFIX}
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="${MONGOCXX_PREFIX}"
 
       # EVERYTHING the configuration declares. This used to be two hand-kept target lists, and both
       # rotted the way hand-kept lists do: `social_node` was missing (and went uncompiled for weeks),
@@ -205,8 +205,8 @@ jobs:
       - name: Build service images
         run: |
           for n in head_server zone_node validador_node persistence_node social_node world_node login_node; do
-            tag="dgs-$(echo $n | tr _ -)"
-            docker build -f docker/Dockerfile.$n -t "$tag:ci" .
+            tag="dgs-${n//_/-}"
+            docker build -f "docker/Dockerfile.$n" -t "$tag:ci" .
           done
           docker images | grep '^dgs-'
 
