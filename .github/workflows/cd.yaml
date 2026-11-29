@@ -37,7 +37,7 @@ jobs:
           mkdir -p sdk
           cp build/libdgs_client.a "sdk/libdgs_client-${tag}.a"
           cp -r include sdk/include
-          tar -C sdk -czf sdk/dgs-sdk-"${tag}".tar.gz libdgs_client-${tag}.a include
+          tar -C sdk -czf "sdk/dgs-sdk-${tag}.tar.gz" "libdgs_client-${tag}.a" include
 
       - name: Publish release
         env:
@@ -46,5 +46,5 @@ jobs:
           tag="${GITHUB_REF_NAME#v}"
           gh release view "dgs-client-${tag}" --repo "${{ github.repository }}" >/dev/null 2>&1 \
             || gh release create "dgs-client-${tag}" --repo "${{ github.repository }}" \
-                 --title "dgs client ${tag}" --notes "SDK del cliente (libdgs_client.a + cabeceras) para el juego. La opción LOCAL del motor compila de `../dgs`; este release es para builds reproducibles via DGS_GIT_TAG=${tag}."
+                 --title "dgs client ${tag}" --notes "SDK del cliente (libdgs_client.a + cabeceras) para el juego. La opción LOCAL del motor compila de ../dgs; este release es para builds reproducibles via DGS_GIT_TAG=${tag}."
           gh release upload "dgs-client-${tag}" --repo "${{ github.repository }}" sdk/* --clobber

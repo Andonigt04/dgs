@@ -63,7 +63,7 @@ jobs:
           CROSSING: ${{ github.event.inputs.crossing }}
         run: |
           # Hard limit raised for this shell (the runner's default is 65 536): needed past ~60 000 players.
-          sudo prlimit --pid $$ --nofile=1048576:1048576 || true
+          sudo prlimit --pid "$$" --nofile=1048576:1048576 || true
           ulimit -n 1048576 || ulimit -n 65536
           echo "fd limit: $(ulimit -n)"
           python3 tools/stress/stress_cluster.py --build build --out /tmp/dgs-curve \

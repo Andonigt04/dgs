@@ -53,7 +53,7 @@ jobs:
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
       - name: clang-tidy (every enabled check is an error)
         run: |
-          ls src/*.cpp nodes/*.cpp | grep -v persistance_node.cpp \
+          for f in src/*.cpp nodes/*.cpp; do [ "$f" = nodes/persistance_node.cpp ] || printf '%s\n' "$f"; done \
             | xargs -P"$(nproc)" -n1 ~/.local/bin/clang-tidy -p build --quiet
         # persistance_node.cpp needs the mongocxx headers to even parse; this job does not install the
         # driver. It is covered by the analyzer when built with mongo locally.
