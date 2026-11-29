@@ -9,7 +9,7 @@ spec:
     app: zone-node
   ports:
     - name: udp
-      port: 42425
-      targetPort: 42425
+      port: 24425
+      targetPort: 24425
       protocol: UDP
       nodePort: 30425

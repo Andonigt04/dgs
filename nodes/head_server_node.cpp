@@ -1,12 +1,24 @@
+#include "include/dgs/metrics.h"
 #include "include/dgs/network.h"
+#include "include/dgs/event_loop.h"
 #include "include/dgs/packet.h"
 #include "include/dgs/auth.h"
 #include "include/dgs/orchestrator.h"
+#include "include/dgs/player_listener.h"
+#include "include/dgs/group.h"
 #include "include/dgs/logger.h"
 #include <csignal>
 
 #include <map>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+#include <atomic>
+#include <mutex>
+#include <set>
+#include <thread>
+#include <utility>
+#include <vector>
 #include <algorithm>
 #include <ctime>
 #include <cstring>
@@ -24,6 +36,7 @@ int main()
     // 6 s; ordinary parent -> exit 141 (128 + SIGPIPE) within seconds of the head closing.
     // A closed peer is an ordinary event: `send` returns EPIPE and the reconnect paths handle it.
     std::signal(SIGPIPE, SIG_IGN);
+    DGS::Metrics::init("head");   // GET /metrics when METRICS_PORT is set (metrics.h)
     DGS::TCPSocket serverSocket;
     DGS::Orchestrator orchestrator(serverSocket);
     DGS::PacketDispatcher dispatcher;
@@ -32,9 +45,16 @@ int main()
 
     dispatcher.registerHandler(DGS::PKT_ZONE_LIST, [&](int fd, DGS::Packet& p)
     {
-        DGS::ZoneListResponse r;
+        // ⚠️ `zones` holds MAX_ZONES (16) and `activeZones` is however many zones have registered —
+        // which, with node auth disabled (the default), is however many anyone cared to register. The
+        // loop used to run to `activeZones.size()`, so the 17th registration made every PKT_ZONE_LIST
+        // write past a stack `ZoneListResponse`. Zero-initialised too: it was sent with stack garbage
+        // in every byte the copy below does not touch. The list is truncated, not refused: a viewer
+        // seeing 16 zones of 20 is a display limit, a head that cannot answer is an outage.
+        DGS::ZoneListResponse r{};
+        const size_t n = std::min<size_t>(orchestrator.activeZones.size(), DGS::MAX_ZONES);
 
-        for (int i = 0; i < orchestrator.activeZones.size(); i++)
+        for (size_t i = 0; i < n; i++)
         {
             r.zones[i].chunkXMin = orchestrator.activeZones[i].chunkXMin;
             r.zones[i].chunkXMax = orchestrator.activeZones[i].chunkXMax;
@@ -48,11 +68,13 @@ int main()
 
         }
 
-        r.count = orchestrator.activeZones.size();
+        r.count = (uint8_t)n;
         DGS::Packet resp;
         resp.pack(r);
 
-        std::cout << resp.getRawData() << ":" << resp.getSize() << std::endl;
+        // (A `std::cout << resp.getRawData()` used to be here: a `uint8_t*` is printed as a C string,
+        // so it dumped binary to the log and READ PAST THE BUFFER looking for a NUL that a packet
+        // does not have.)
         serverSocket.send(fd, resp.getRawData(), resp.getSize());
     });
     
@@ -240,6 +262,29 @@ int main()
                       << " NOT routed -> telling fd=" << fd << " to keep it" << std::endl;
     });
 
+    // GROUPS (group.h): joined entities — a tractor and its trailer — cross as ONE unit, routed by the
+    // ROOT's chunk (a member's own chunk can still be on this side of the border). Same contract as
+    // PKT_REASSIGN: forward the whole packet to the new owner, answer the ceding zone 1 (let go) or 2
+    // (keep it), and the ceding zone re-sends until it hears 1.
+    dispatcher.registerHandler(DGS::PKT_GROUP_HANDOFF, [&](int fd, DGS::Packet& p)
+    {
+        DGS::GroupHandoff g;
+        if (!DGS::unpackGroupHandoff(p, g) || g.ack != 0) return;   // malformed, or not a request
+        const int targetFD = orchestrator.findTargetNode(g.chunkX, g.chunkY, g.chunkZ);
+        bool routed = false;
+        if (targetFD != -1 && targetFD != fd)
+            routed = serverSocket.send(targetFD, p.getRawData(), p.getSize());
+        std::cout << "[HeadServer] PKT_GROUP_HANDOFF root=" << g.root << " members=" << g.members.size()
+                  << " chunk=(" << g.chunkX << "," << g.chunkY << "," << g.chunkZ << ") targetFD=" << targetFD
+                  << (routed ? " routed" : " NOT routed -> keep it") << std::endl;
+        DGS::GroupHandoff answer;
+        answer.ack = routed ? 1 : 2;
+        answer.root = g.root;
+        answer.chunkX = g.chunkX; answer.chunkY = g.chunkY; answer.chunkZ = g.chunkZ;
+        DGS::Packet pa; DGS::packGroupHandoff(pa, answer);
+        serverSocket.send(fd, pa.getRawData(), pa.getSize());
+    });
+
         dispatcher.registerHandler(DGS::PKT_ZONE_REGION, [&](int fd, DGS::Packet& p)
     {
         // §3.9 Merge/handoff: the ceding zone serialised its region; we route it by anchor to the zone
@@ -301,7 +346,7 @@ int main()
     // start routing other people's entities to them.
     DGS::AuthGate gate("HeadServer");
 
-    if (!serverSocket.listen(42424))
+    if (!serverSocket.listen(24424))
     {
         std::cerr << "[HeadServer] Failed to start the server. Port already in use?" << std::endl;
         return 1;
@@ -309,22 +354,106 @@ int main()
     std::cout << "[HeadServer] Listening..." << std::endl;
     gate.announce();
 
+    // ── THE PLAYER PORT (PLAYER_PORT, default 24434; 0 = off) — include/dgs/player_listener.h ────────
+    // With TLS on, the port above is MUTUAL and a player has no certificate: players get their own
+    // port, server-authenticated TLS, handshakes off this loop, and a ROLE — here the head answers zone
+    // queries and the zone list and NOTHING else, not even with the cluster secret.
+    static DGS::PlayerListener players;
+    if (!players.start(std::atoi(DGS::envOr("PLAYER_PORT", "24434")), "HeadServer")) return 1;
+
     int epollFD = epoll_create1(0);
 
     epoll_event ev;
     ev.events = EPOLLIN;
     ev.data.fd = serverSocket.getSocketFD();
     epoll_ctl(epollFD, EPOLL_CTL_ADD, serverSocket.getSocketFD(), &ev);
+    if (players.eventFd() >= 0) { ev.events = EPOLLIN; ev.data.fd = players.eventFd(); epoll_ctl(epollFD, EPOLL_CTL_ADD, players.eventFd(), &ev); }
 
     epoll_event events[64];
 
+    // ⚠️ THE LOOP NEVER BLOCKS ON ONE PEER. It used to call `receive`, which reads a WHOLE frame and
+    // waits until it has it — so a connection that sent a length prefix and half a payload, and then
+    // simply held the socket open, froze the head for every other node and player, indefinitely.
+    // Found by `tools/fuzz/boofuzz_nodes.py` (case 703: `00 00 00 02 07`), confirmed by hand: zone
+    // queries went unanswered for as long as the 5-byte peer stayed connected, with no credentials
+    // needed. Now each connection has its own `PacketFramer`: the loop reads what is THERE
+    // (`receiveSome`, non-blocking), keeps the partial frame, and dispatches only complete ones.
+    std::map<int, DGS::PacketFramer> framers;
+    std::vector<int> again;   // TLS fds whose OpenSSL buffer still holds data epoll cannot see
+
+    auto dropPeer = [&](int fd) {
+        epoll_ctl(epollFD, EPOLL_CTL_DEL, fd, nullptr);
+        serverSocket.closeClient(fd);
+        gate.forget(fd);
+        framers.erase(fd);
+        players.forget(fd);
+        auto it = std::find(nodeClients.begin(), nodeClients.end(), fd);
+        if (it != nodeClients.end()) nodeClients.erase(it);
+    };
+
+    auto handleFrame = [&](int fd, DGS::Packet& p) {
+
+        // PLAYER PORT: a fixed, short list — and no `gate`, so a cluster secret presented here grants
+        // nothing. Everything else is ignored and counted (a player client never sends it; something
+        // that does is probing).
+        if (players.isPlayer(fd))
+        {
+            const DGS::PacketType pt = p.getType();
+            if (pt == DGS::PKT_ZONE_QUERY || pt == DGS::PKT_ZONE_LIST) dispatcher.dispatch(fd, p);
+            else players.forbidden(fd, (int)pt);
+            return;
+        }
+
+        if (gate.consume(fd, p)) return;   // it was the credential, not a request
+
+        // The privileged half. A client's zone query and zone list stay open: clients
+        // authenticate against the login API, not against this.
+        const DGS::PacketType t = p.getType();
+        const bool privileged = t == DGS::PKT_METRICS       || t == DGS::PKT_REASSIGN ||
+                                t == DGS::PKT_GROUP_HANDOFF ||
+                                t == DGS::PKT_ZONE_REGION   || t == DGS::PKT_DRAIN    ||
+                                t == DGS::PKT_DELETE_ZONE   || t == DGS::PKT_VALIDATOR_STATUS ||
+                                t == DGS::PKT_ENTITY_TRANSFER;
+        if (privileged && !gate.allows(fd)) { gate.refuse(fd, (int)t); return; }
+
+        dispatcher.dispatch(fd, p);
+    };
+
+    auto handleReadable = [&](int fd) {
+        if (!DGS::drainFrames(serverSocket, fd, framers[fd], again, "HeadServer",
+                              [&](DGS::Packet& p) { handleFrame(fd, p); }))
+            dropPeer(fd);
+    };
+
     while (true)
     {
-        int n = epoll_wait(epollFD, events, 64, -1);
+        int n = epoll_wait(epollFD, events, 64, again.empty() ? -1 : 0);
+        {
+            // Refreshed when the loop wakes — zones report at ~10 Hz, so an idle head is still current.
+            static auto& mZones = DGS::Metrics::Registry::get().gauge("dgs_head_zones", "Zones registered with the head");
+            static auto& mConns = DGS::Metrics::Registry::get().gauge("dgs_head_connections", "Open TCP connections (zones, players, nodes)");
+            mZones.set((double)orchestrator.activeZones.size());
+            mConns.set((double)framers.size());
+        }
+
+        std::vector<int> retry;
+        retry.swap(again);
+        for (int fd : retry)
+            if (framers.count(fd)) handleReadable(fd);
 
         for (int i = 0; i < n; i++)
         {
             int fd = events[i].data.fd;
+            if (fd == players.eventFd())
+            {
+                players.drain(serverSocket, [&](int pfd) {
+                    ev.events = EPOLLIN;
+                    ev.data.fd = pfd;
+                    epoll_ctl(epollFD, EPOLL_CTL_ADD, pfd, &ev);
+                    framers[pfd];
+                }, &again);
+                continue;
+            }
             if (fd == serverSocket.getSocketFD())
             {
                 int newFD = serverSocket.accept();
@@ -333,50 +462,12 @@ int main()
                 ev.data.fd = newFD;
                 epoll_ctl(epollFD, EPOLL_CTL_ADD, newFD, &ev);
                 nodeClients.push_back(newFD);
+                framers[newFD];
                 std::cout << "[HeadServer] New zone connected. FD: " << newFD << std::endl;
             }
-            else
+            else if (framers.count(fd))
             {
-                // ⚠️ DRAINED, not read once. `epoll` reports the KERNEL's buffer; with TLS on, OpenSSL
-                // can be holding decrypted bytes the kernel no longer has, so a packet would sit
-                // unread until the peer happened to send another one. `pending()` is that question.
-                // An epoll wake-up is not proof of application data once TLS is on: the handshake's
-                // trailing records (a TLS 1.3 `NewSessionTicket`, say) wake it too, and the blocking
-                // read below would then wait for a message nobody sent. See `TCPSocket::pending`.
-                if (serverSocket.tlsEnabled() && !serverSocket.pending(fd)) continue;
-
-                uint8_t buffer[8192];
-                bool peerGone = false;
-                do {
-                int bytesRead = serverSocket.receive(fd, buffer, 8192);
-
-                if (bytesRead <= 0)
-                {
-                    peerGone = true;
-                    epoll_ctl(epollFD, EPOLL_CTL_DEL, fd, nullptr);
-                    serverSocket.closeClient(fd);
-                    gate.forget(fd);
-                    nodeClients.erase(std::find(nodeClients.begin(), nodeClients.end(), fd));
-                }
-                else
-                {
-                    DGS::Packet p;
-                    p.setBuffer(buffer, bytesRead);
-
-                    if (gate.consume(fd, p)) continue;   // it was the credential, not a request
-
-                    // The privileged half. A client's zone query and zone list stay open: clients
-                    // authenticate against the login API, not against this.
-                    const DGS::PacketType t = p.getType();
-                    const bool privileged = t == DGS::PKT_METRICS       || t == DGS::PKT_REASSIGN ||
-                                            t == DGS::PKT_ZONE_REGION   || t == DGS::PKT_DRAIN    ||
-                                            t == DGS::PKT_DELETE_ZONE   || t == DGS::PKT_VALIDATOR_STATUS ||
-                                            t == DGS::PKT_ENTITY_TRANSFER;
-                    if (privileged && !gate.allows(fd)) { gate.refuse(fd, (int)t); continue; }
-
-                    dispatcher.dispatch(fd, p); 
-                }
-                } while (!peerGone && serverSocket.pending(fd));
+                handleReadable(fd);
             }
         }
     }

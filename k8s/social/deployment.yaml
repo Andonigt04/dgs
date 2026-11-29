@@ -1,0 +1,87 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: social
+  namespace: dgs
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: social
+  template:
+    metadata:
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9464"
+        prometheus.io/path: "/metrics"
+      labels:
+        app: social
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: social
+          image: dgs-social-node:latest
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+          imagePullPolicy: Never
+          env:
+            # GET /metrics (include/dgs/metrics.h), scraped by k8s/monitoring. Only Prometheus may reach
+            # it (k8s/network/policies.yaml, allow-metrics-scrape).
+            - name: METRICS_PORT
+              value: "9464"
+            # The PLAYER port: what game clients connect to. Server-authenticated TLS with this pod's
+            # certificate (or DGS_PLAYER_TLS_CERT/KEY: a certificate for the PUBLIC name players dial —
+            # the cluster CA's one only carries in-cluster names, and clients check the name).
+            - name: SOCIAL_PLAYER_PORT
+              value: "24440"
+            # Mutual TLS, from the cert-manager Secret mounted below (k8s/tls/certificates.yaml).
+            - name: DGS_TLS_CERT
+              value: /etc/dgs/tls/tls.crt
+            - name: DGS_TLS_KEY
+              value: /etc/dgs/tls/tls.key
+            - name: DGS_TLS_CA
+              value: /etc/dgs/tls/ca.crt
+            - name: PERSISTENCE_HOST
+              value: "persistence"
+            - name: PERSISTENCE_PORT
+              value: "24429"
+            - name: SOCIAL_TCP_PORT
+              value: "24430"
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/dgs/tls
+              readOnly: true
+            - name: work
+              mountPath: /var/lib/dgs
+          ports:
+            - name: metrics
+              containerPort: 9464
+              protocol: TCP
+            - containerPort: 24430       # node port (mutual TLS)
+            - name: players                # player port (server-auth TLS, player_listener.h)
+              containerPort: 24440
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "1"
+              memory: "512Mi"
+      volumes:
+        - name: tls
+          secret:
+            secretName: social-tls
+            defaultMode: 0440   # group-readable: fsGroup 10001 is how the non-root node reads it
+        - name: work
+          emptyDir: {}

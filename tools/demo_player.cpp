@@ -9,7 +9,7 @@
 // treatment — the zone's S1 filter, the validator, the lease. If it moved faster than the speed it
 // declares, S1 would throw it out, which is the point of declaring one.
 //
-//   demo_player [zone-host] [zone-udp-port] [count]        default 127.0.0.1 42420 8
+//   demo_player [zone-host] [zone-udp-port] [count]        default 127.0.0.1 24420 8
 //
 // Env: DEMO_CHUNK_X / DEMO_CHUNK_Y / DEMO_CHUNK_Z  the chunk the crowd walks in (default 50,50,50)
 //      DEMO_SPEED                                  m/s (default 40, and the steps stay under it)
@@ -37,15 +37,14 @@ int main(int argc, char** argv)
     std::signal(SIGTERM, onSigint);
 
     const std::string host = argc > 1 ? argv[1] : "127.0.0.1";
-    const int         port = argc > 2 ? std::atoi(argv[2]) : 42420;
+    const int         port = argc > 2 ? std::atoi(argv[2]) : 24420;
     const int         count = argc > 3 ? std::atoi(argv[3]) : 8;
 
-    const int32_t cx = std::atoi(std::getenv("DEMO_CHUNK_X") ? std::getenv("DEMO_CHUNK_X") : "50");
-    const int32_t cy = std::atoi(std::getenv("DEMO_CHUNK_Y") ? std::getenv("DEMO_CHUNK_Y") : "50");
-    const int32_t cz = std::atoi(std::getenv("DEMO_CHUNK_Z") ? std::getenv("DEMO_CHUNK_Z") : "50");
-    const float speed = (float)std::atof(std::getenv("DEMO_SPEED") ? std::getenv("DEMO_SPEED") : "40");
-    const float chunkM = (float)std::atof(std::getenv("DEMO_CHUNK_SIZE")
-                                          ? std::getenv("DEMO_CHUNK_SIZE") : "1000");
+    const int32_t cx = std::atoi(DGS::envOr("DEMO_CHUNK_X", "50"));
+    const int32_t cy = std::atoi(DGS::envOr("DEMO_CHUNK_Y", "50"));
+    const int32_t cz = std::atoi(DGS::envOr("DEMO_CHUNK_Z", "50"));
+    const float speed = (float)std::atof(DGS::envOr("DEMO_SPEED", "40"));
+    const float chunkM = (float)std::atof(DGS::envOr("DEMO_CHUNK_SIZE", "1000"));
 
     DGS::UDPSocket udp;
     udp.bind(0);

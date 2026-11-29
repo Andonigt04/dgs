@@ -1,0 +1,30 @@
+# pre-commit: `python3 -m pip install --user pre-commit && pre-commit install`
+#
+# The secret scan runs on what is STAGED, before the commit exists: a key that reaches a commit is in
+# the history for good, and CI's full-history gitleaks job can only report it after the fact.
+# gitleaks is the pinned binary from tools/ci/install_tools.sh (same version CI uses), not pre-commit's
+# own build of it, so the two cannot disagree.
+repos:
+  - repo: local
+    hooks:
+      - id: gitleaks
+        name: gitleaks (staged changes)
+        entry: tools/ci/gitleaks_staged.sh
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+      - id: kyverno-offline
+        name: k8s manifests pass the admission policies
+        entry: tools/ci/kyverno_check.sh
+        language: system
+        files: ^k8s/
+        pass_filenames: false
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-merge-conflict
+      - id: check-yaml
+        args: [--allow-multiple-documents]
+      - id: detect-private-key
+      - id: check-added-large-files
+        args: [--maxkb=1024]

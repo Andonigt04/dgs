@@ -1,0 +1,123 @@
+# world_node: the world clock (and, next, the slow world state). ONE replica on purpose — it is the
+# single source of world time; zones and clients keep extrapolating the last segment while it is down.
+# WORLD_ORIGIN_UTC_MS is FIXED here so the world never restarts from "now"; the PVC keeps the segment
+# after a rate change (PKT_WORLD_TIME_SET), so it survives the pod being rescheduled.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: world
+  namespace: dgs
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate          # never two clocks at once
+  selector:
+    matchLabels:
+      app: world
+  template:
+    metadata:
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9464"
+        prometheus.io/path: "/metrics"
+      labels:
+        app: world
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: world
+          image: dgs-world-node:latest
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+          imagePullPolicy: Never
+          env:
+            # GET /metrics (include/dgs/metrics.h), scraped by k8s/monitoring. Only Prometheus may reach
+            # it (k8s/network/policies.yaml, allow-metrics-scrape).
+            - name: METRICS_PORT
+              value: "9464"
+            # The PLAYER port: what game clients connect to. Server-authenticated TLS with this pod's
+            # certificate (or DGS_PLAYER_TLS_CERT/KEY: a certificate for the PUBLIC name players dial —
+            # the cluster CA's one only carries in-cluster names, and clients check the name).
+            - name: WORLD_PLAYER_PORT
+              value: "24441"
+            - name: WORLD_TCP_PORT
+              value: "24431"
+            - name: WORLD_ORIGIN_UTC_MS
+              value: "1795910400000"   # 2026-11-29T00:00:00Z: world time 0
+            - name: WORLD_STATE_FILE
+              value: /var/lib/dgs/state/world_clock.state
+            # The world's DESCRIPTION, handed to every zone, validator and client (PKT_WORLD_INFO): the
+            # inputs of the engine's pure functions. Changing any of these is a NEW world.
+            - name: WORLD_SEED
+              value: "424242"
+            - name: WORLD_PROFILE
+              value: "0"
+            - name: WORLD_RELIEF
+              value: "1.0"
+            - name: WORLD_PLANET_RADIUS
+              value: "6371000"
+            - name: WORLD_PLANET_CENTER
+              value: "0,0,0"
+            - name: WEATHER_TIME_SCALE
+              value: "1"
+            # Mutual TLS, from the cert-manager Secret mounted below (k8s/tls/certificates.yaml).
+            - name: DGS_TLS_CERT
+              value: /etc/dgs/tls/tls.crt
+            - name: DGS_TLS_KEY
+              value: /etc/dgs/tls/tls.key
+            - name: DGS_TLS_CA
+              value: /etc/dgs/tls/ca.crt
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/dgs/tls
+              readOnly: true
+            - name: work
+              mountPath: /var/lib/dgs
+            - name: state
+              mountPath: /var/lib/dgs/state
+          ports:
+            - name: metrics
+              containerPort: 9464
+              protocol: TCP
+            - containerPort: 24431       # node port (mutual TLS)
+            - name: players                # player port (server-auth TLS, player_listener.h)
+              containerPort: 24441
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "32Mi"
+            limits:
+              cpu: "500m"
+              memory: "128Mi"
+      volumes:
+        - name: tls
+          secret:
+            secretName: world-tls
+            defaultMode: 0440   # group-readable: fsGroup 10001 is how the non-root node reads it
+        - name: work
+          emptyDir: {}
+        - name: state
+          persistentVolumeClaim:
+            claimName: world-state
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: world-state
+  namespace: dgs
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 16Mi

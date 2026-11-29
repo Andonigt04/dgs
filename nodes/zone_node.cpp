@@ -1,7 +1,11 @@
 #include "include/dgs/network.h"
+#include "include/dgs/world_clock.h"
 #include "include/dgs/packet.h"
 #include "include/dgs/auth.h"
 #include "include/dgs/game_module.h"
+#include "include/dgs/perception.h"
+#include "include/dgs/group.h"
+#include "include/dgs/metrics.h"
 
 #include <iostream>
 #include <fstream>
@@ -22,6 +26,7 @@
 #include <mutex>
 #include <thread>
 #include <poll.h>
+#include <fcntl.h>
 #include <sys/socket.h>
 
 static uint64_t nowMs()
@@ -44,7 +49,12 @@ static uint64_t g_bytesTx = 0;
 // forwarding chokepoint plus S1, and the world advances from client updates.
 static const DGS::GameModule* z_mod   = nullptr;   // null → do not simulate
 static DGS::WorldQuery        z_wq{};              // read-only world lent to the module
+static DGS::WorldClockFollower z_world;            // world time for z_wq (world_node)
 static DGS::ZoneHandle        z_zone  = nullptr;   // zone created by the module (authoritative state)
+// OPTIONAL perception rule (perception.h). Null = radius only. It needs `z_zone`, so a module that has
+// perception but no `step` still gets its zone created — it just does not simulate.
+static const DGS::PerceptionModule* z_perc = nullptr;
+static std::atomic<bool>     z_susPerc{false};   // crashed once → radius only from then on
 
 static volatile int g_draining = 0;   // §3.9: while DRAINING we claim no new ownership (we are retiring)
 
@@ -87,11 +97,11 @@ static void z_installCrashGuard()
 static void loadZoneModule()
 {
     // Read-only world: chunk size in the host's units (coordinates arrive de-quantised by the host).
-    float km = (float)std::atof(std::getenv("DGS_CHUNK_KM") ? std::getenv("DGS_CHUNK_KM") : "1.0");
+    float km = (float)std::atof(DGS::envOr("DGS_CHUNK_KM", "1.0"));
     z_wq = DGS::WorldQuery{};
     z_wq.chunkSizeX = km; z_wq.chunkSizeY = km; z_wq.chunkSizeZ = km;
 
-    const char* so = std::getenv("GAME_MODULE_SO") ? std::getenv("GAME_MODULE_SO") : "libharuka_rules.so";
+    const char* so = DGS::envOr("GAME_MODULE_SO", "libharuka_rules.so");
     void* h = dlopen(so, RTLD_NOW);
     if (!h)
     {
@@ -105,19 +115,28 @@ static void loadZoneModule()
         std::cout << "[ZoneNode] invalid module / ABI != " << DGS::GAME_MODULE_ABI << " -> no simulation" << std::endl;
         dlclose(h); z_mod = nullptr; return;
     }
-    if (!z_mod->step)
+    if (auto pe = (const DGS::PerceptionModule* (*)())dlsym(h, "dgs_game_perception_v1"))
     {
-        std::cout << "[ZoneNode] module has no `step` -> no simulation in this zone" << std::endl;
+        const DGS::PerceptionModule* pm = pe();
+        if (pm && pm->abiVersion == DGS::PERCEPTION_ABI && pm->perceive) z_perc = pm;
+        else std::cout << "[ZoneNode] perception table invalid / ABI != " << DGS::PERCEPTION_ABI
+                       << " -> radius only" << std::endl;
+    }
+    if (!z_mod->step && !z_perc)
+    {
+        std::cout << "[ZoneNode] module has neither `step` nor perception -> nothing to do with it" << std::endl;
         dlclose(h); z_mod = nullptr; return;
     }
     if (z_mod->createZone) z_zone = z_mod->createZone(&z_wq);
     if (!z_zone)
     {
-        std::cout << "[ZoneNode] createZone failed -> no simulation" << std::endl;
-        dlclose(h); z_mod = nullptr; return;
+        std::cout << "[ZoneNode] createZone failed -> no simulation, radius only" << std::endl;
+        dlclose(h); z_mod = nullptr; z_perc = nullptr; return;
     }
     std::cout << "[ZoneNode] rules module '" << (z_mod->name ? z_mod->name : "?")
-              << "' ABI=" << z_mod->abiVersion << " -> zone simulation active" << std::endl;
+              << "' ABI=" << z_mod->abiVersion
+              << (z_mod->step ? " -> zone simulation active" : " -> no `step`, no simulation")
+              << (z_perc ? " · perception rule active" : " · radius only") << std::endl;
 }
 
 float getRAM()
@@ -166,6 +185,37 @@ static void angleToQuat(uint16_t angle, float rot[4])
 // the only correct thing to do. Un-acked handoffs are re-sent on a throttle. The failure mode changed
 // from "the entity vanishes" to "the entity lingers in the wrong zone for a moment", which is visible,
 // recoverable, and bounded by the ordinary lease.
+// The joints between the entities this zone owns (group.h): a tractor and its trailer cross zones as
+// ONE unit. Global like the module state above — the free functions of the tick need it.
+static DGS::JointGraph g_joints;
+// WHO DRIVES WHAT (ACTION_CONTROL): group root (or lone world object) -> the player who holds the
+// controls. Only that player's updates for those uuids are accepted (see the client update path).
+static std::map<uint32_t, uint32_t> g_controllers;
+
+/// Hands the WHOLE group of `root` to the head in one PKT_GROUP_HANDOFF, routed by the root's chunk.
+static bool sendGroupHandoff(DGS::TCPSocket& tcp, const std::vector<DGS::EntityTransfer>& entities, uint32_t root)
+{
+    DGS::GroupHandoff g;
+    g.ack = 0; g.root = root;
+    auto ctl = g_controllers.find(root);
+    g.controller = ctl == g_controllers.end() ? 0u : ctl->second;   // the driver crosses with it
+    const std::set<uint32_t> members = g_joints.component(root);
+    for (const auto& e : entities)
+    {
+        if (!members.count(e.uuid)) continue;
+        g.members.push_back(e);
+        if (e.uuid == root) { g.chunkX = e.chunkX; g.chunkY = e.chunkY; g.chunkZ = e.chunkZ; }
+    }
+    // Only joints between members we actually HAVE: a member that vanished must not make the
+    // receiving zone adopt a joint to nothing (unpackGroupHandoff would refuse the whole packet).
+    std::set<uint32_t> have;
+    for (const auto& m : g.members) have.insert(m.uuid);
+    for (const auto& j : g_joints.jointsOf(root)) if (have.count(j.a) && have.count(j.b)) g.joints.push_back(j);
+    DGS::Packet p; DGS::packGroupHandoff(p, g);
+    g_bytesTx += p.getSize();
+    return tcp.send(tcp.getSocketFD(), p.getRawData(), p.getSize());
+}
+
 void checkAndTransfer(DGS::TCPSocket& tcp, std::vector<DGS::EntityTransfer>& entities,
                       std::map<uint32_t, uint64_t>& ownedUntil,
                       std::map<uint32_t, uint64_t>& handoffLastTry,
@@ -180,6 +230,9 @@ void checkAndTransfer(DGS::TCPSocket& tcp, std::vector<DGS::EntityTransfer>& ent
                    it->chunkY < yMin || it->chunkY > yMax ||
                    it->chunkZ < zMin || it->chunkZ > zMax;
 
+        // A JOINED member never moves zone on its own: the group goes when its ROOT leaves (group.h).
+        if (out && g_joints.isFollower(it->uuid)) { ++it; continue; }
+
         if (out)
         {
             // Throttle: an un-acked handoff is retried, not spammed once per tick.
@@ -192,6 +245,18 @@ void checkAndTransfer(DGS::TCPSocket& tcp, std::vector<DGS::EntityTransfer>& ent
             std::cout << "[ZoneNode] Entity " << it->uuid
                       << (first ? " out of bounds. Transferring..." : " handoff not acked yet, re-sending")
                       << std::endl;
+
+            // A group root — or a lone vehicle someone is DRIVING: its controller must cross with it,
+            // and only the group packet carries that.
+            if (g_joints.isRoot(it->uuid) || g_controllers.count(it->uuid))
+            {
+                const bool ok = sendGroupHandoff(tcp, entities, it->uuid);
+                std::cout << "[ZoneNode] group of " << it->uuid << " ("
+                          << g_joints.component(it->uuid).size() << " members) handed off as ONE unit"
+                          << (ok ? "" : " -- WRITE FAILED, will retry") << std::endl;
+                ++it;   // kept until the head says it landed (PKT_GROUP_HANDOFF ack=1)
+                continue;
+            }
 
             // §3.6 handoff: the entity crosses into a neighbouring zone → we cede AUTHORITY explicitly.
             // The head routes it to the new owner by chunk (PKT_REASSIGN), which promotes it (ghost→real).
@@ -258,7 +323,9 @@ void emitGhostDeltas(DGS::TCPSocket& tcp,
             angleToQuat(e.angle, delta.rot);
         }
 
-        if (isNew || std::memcmp(&e.stats, &it->second.stats, sizeof(DGS::Stats)) != 0)
+        // Byte comparison ON PURPOSE (a dirty check, not equality): both sides were memcpy'd off the
+        // wire, padding included, and a NaN that did not change must not count as a change.
+        if (isNew || std::memcmp(&e.stats, &it->second.stats, sizeof(DGS::Stats)) != 0) // NOLINT(bugprone-suspicious-memory-comparison,cert-exp42-c,cert-flp37-c)
         {
             delta.dirtyMask |= DGS::DIRTY_STATS;
             delta.stats = e.stats;
@@ -377,6 +444,11 @@ void broadcastToClient(DGS::UDPSocket& udp,
     const bool filtered = radiusM > 0.0f && haveCentre;
     const float r2 = radiusM * radiusM;
 
+    // BATCHED: one `sendmmsg` per 64 datagrams instead of one `sendto` each (and the address resolved
+    // once, not per frame). The broadcast is N×M datagrams a period and the per-datagram syscall was
+    // its whole cost: stress_cluster.py had the broadcast phase at p99 33 ms with 128 players.
+    static thread_local std::vector<std::pair<const uint8_t*, size_t>> batch;
+    batch.clear();
     for (const auto& f : snapshot.frames)
     {
         if (filtered && f.uuid != selfUuid)
@@ -386,8 +458,105 @@ void broadcastToClient(DGS::UDPSocket& udp,
             const float dx = f.gx - cx, dy = f.gy - cy, dz = f.gz - cz;
             if (dx * dx + dy * dy + dz * dz > r2) continue;
         }
-        udp.sendRaw(addr, port, f.bytes.data(), f.bytes.size());
+        batch.push_back({ f.bytes.data(), f.bytes.size() });
         g_bytesTx += f.bytes.size();   // already the WIRE size: the frame was sealed when it was built
+    }
+    udp.sendRawBatch(addr, port, batch);
+}
+
+// ── PERCEPTION (perception.h) ────────────────────────────────────────────────────────────────────
+// The module's answer for one pair, behind the same crash guard as `step`. A crash suspends the rule
+// for good (radius only from then on) — and, since the guard is shared, the module's simulation too:
+// a module that segfaulted is not trusted with either.
+static int perceiveGuarded(const DGS::PerceiveEntity& o, const DGS::PerceiveEntity& t, float marginM,
+                           DGS::PerceiveResult& r)
+{
+    if (!z_perc || !z_zone || z_susPerc.load()) return 0;
+    int ok = 0;
+    if (sigsetjmp(z_sigJmp, 1) == 0)
+    {
+        z_inModule = 1;
+        ok = z_perc->perceive(z_zone, &o, &t, marginM, &z_wq, &r);
+        z_inModule = 0;
+    }
+    else
+    {
+        z_inModule = 0;
+        z_susPerc.store(true);
+        std::cout << "[ZoneNode] CRASH in the module during perceive -> radius only from now on" << std::endl;
+        return 0;
+    }
+    return ok;
+}
+
+static DGS::PerceptionConfig perceptionConfigFromEnv()
+{
+    DGS::PerceptionConfig c;
+    c.evalMs     = (uint32_t)std::max(1, std::atoi(DGS::envOr("PERCEPTION_EVAL_MS", "200")));
+    c.holdMs     = (uint32_t)std::max(0, std::atoi(DGS::envOr("PERCEPTION_HOLD_MS", "300")));
+    c.marginM    = (float)std::atof(DGS::envOr("PERCEPTION_MARGIN_M", "2"));
+    c.soundCellM = (float)std::atof(DGS::envOr("PERCEPTION_SOUND_CELL_M", "10"));
+    if (!(c.soundCellM > 0.0f)) c.soundCellM = 10.0f;
+    return c;
+}
+
+/// One player's view of the snapshot through the perception rule: the frames it perceives, ONE datagram
+/// with every anonymous sound point, and the uuids it must stop drawing.
+static void broadcastPerceived(DGS::UDPSocket& udp, const std::string& addr, int port,
+                               const BroadcastFrames& snapshot,
+                               const std::vector<DGS::PerceiveEntity>& all,
+                               const std::unordered_map<uint32_t, size_t>& frameOf,
+                               size_t observerIdx, float radiusM,
+                               DGS::PerceptionFilter& filter, uint64_t now)
+{
+    const DGS::PerceiveEntity& obs = all[observerIdx];
+    const uint32_t selfUuid = obs.uuid;
+
+    const double r2 = (double)radiusM * radiusM;
+    std::vector<DGS::PerceiveEntity> cand;
+    for (const auto& t : all)
+    {
+        if (t.uuid == selfUuid) continue;
+        if (radiusM > 0.0f) {
+            const double dx = t.g[0] - obs.g[0], dy = t.g[1] - obs.g[1], dz = t.g[2] - obs.g[2];
+            if (dx * dx + dy * dy + dz * dz > r2) continue;
+        }
+        cand.push_back(t);
+    }
+
+    // What the observer DRIVES (ACTION_CONTROL) — the vehicle and its whole group — is always SEEN: a
+    // driver who lost sight of their own trailer behind a wall would be steering something invisible.
+    auto fn = [](const DGS::PerceiveEntity& o, const DGS::PerceiveEntity& t, float m, DGS::PerceiveResult& r) {
+        auto c = g_controllers.find(g_joints.rootOf(t.uuid));
+        if (c != g_controllers.end() && c->second == o.uuid) { r.level = DGS::PERCEIVE_SEEN; r.loudness = 0; return 1; }
+        return perceiveGuarded(o, t, m, r);
+    };
+    const DGS::PerceptionFilter::Decision d = filter.evaluate(obs, cand, now, fn);
+
+    static thread_local std::vector<std::pair<const uint8_t*, size_t>> batch;
+    batch.clear();
+    for (uint32_t u : d.seen)
+    {
+        auto it = frameOf.find(u);
+        if (it == frameOf.end()) continue;
+        const auto& f = snapshot.frames[it->second];
+        batch.push_back({ f.bytes.data(), f.bytes.size() });
+        g_bytesTx += f.bytes.size();
+    }
+    udp.sendRawBatch(addr, port, batch);
+    auto sendSealed = [&](const DGS::Packet& p) {
+        std::vector<uint8_t> wire;
+        DGS::sealForUdp(p.getRawData(), p.getSize(), wire);   // per recipient: these differ per player
+        udp.sendRaw(addr, port, wire.data(), wire.size());
+        g_bytesTx += wire.size();
+    };
+    if (d.soundsChanged) { DGS::Packet p; DGS::packSoundPoints(p, d.sounds); sendSealed(p); }
+    for (size_t i = 0; i < d.gone.size(); i += DGS::MAX_GONE_PER_PKT)
+    {
+        DGS::Packet p;
+        DGS::packEntityGone(p, d.gone.data() + i,
+                            (uint16_t)std::min<size_t>(DGS::MAX_GONE_PER_PKT, d.gone.size() - i));
+        sendSealed(p);
     }
 }
 
@@ -407,6 +576,7 @@ struct PendingValidation
     uint16_t   pendingAction  = 0;   ///< ActionKind, cuando `applyOnAccept`
     uint32_t   actor          = 0;   ///< a quien hay que contestarle
     uint32_t   clientReqId    = 0;   ///< el numero con el que EL reconoce su peticion
+    uint32_t   joinOther      = 0;   ///< JOIN/SPLIT: la otra entidad de la union (0 en SPLIT = todas)
 };
 
 // Last known GLOBAL position of each entity (baseline for the S1 pre-check and for the REQ).
@@ -486,6 +656,39 @@ int main()
     // 6 s; ordinary parent -> exit 141 (128 + SIGPIPE) within seconds of the head closing.
     // A closed peer is an ordinary event: `send` returns EPIPE and the reconnect paths handle it.
     std::signal(SIGPIPE, SIG_IGN);
+
+    // GET /metrics (metrics.h), off unless METRICS_PORT is set.
+    DGS::Metrics::init("zone");
+    auto& M = DGS::Metrics::Registry::get();
+    auto& mTick       = M.histogram("dgs_zone_tick_ms", "Time spent in one zone tick (work, not the sleep)",
+                                    { 0.1, 0.25, 0.5, 1, 2, 4, 8, 16.7, 33, 66, 100 });
+    auto& mOverrun    = M.counter("dgs_zone_tick_overrun_total", "Ticks whose work exceeded ZONE_TICK_US");
+    auto& mEntities   = M.gauge("dgs_zone_entities", "Entities this zone serves");
+    auto& mClients    = M.gauge("dgs_zone_clients", "Players this zone broadcasts to");
+    auto& mObservers  = M.gauge("dgs_zone_observers", "Read-only observers subscribed");
+    auto& mGhosts     = M.gauge("dgs_zone_ghosts", "Ghost entities from neighbour zones");
+    auto& mRx         = M.counter("dgs_bytes_rx_total", "Bytes received");
+    auto& mTx         = M.counter("dgs_bytes_tx_total", "Bytes sent");
+    auto& mS1         = M.counter("dgs_zone_s1_blocked_total", "Updates discarded by the zone's own S1 check (teleport / speed)");
+    auto& mValSent    = M.counter("dgs_zone_validations_sent_total", "Validation requests sent to the validator");
+    auto& mValTimeout = M.counter("dgs_zone_validation_timeouts_total", "Validation requests that timed out");
+    auto& mViolations = M.counter("dgs_zone_violations_total", "Updates the validator rejected");
+    auto& mValState   = M.gauge("dgs_zone_validator_state", "0 = no validator (fail-open, S1 only), 1 = ok, 2 = breaker open");
+    auto& mHeadUp     = M.gauge("dgs_zone_head_connected", "1 while the link to the head server is up");
+    auto& mModCrash   = M.gauge("dgs_module_crashed", "1 once the rules module crashed (simulation/perception suspended)");
+    auto& mPercActive = M.gauge("dgs_perception_active", "1 while a perception rule filters what players are sent");
+    auto& mPercPairs  = M.gauge("dgs_perception_pairs", "Observer/target pairs the perception filter tracks");
+    // WHERE A SLOW TICK GOES. One histogram per phase of the tick, so "the tick is over budget" comes
+    // with "and it is THIS part" (the stress test needed it: no profiler is attachable everywhere).
+    const std::vector<double> phaseBuckets{ 0.1, 0.25, 0.5, 1, 2, 4, 8, 16.7, 33, 66, 100 };
+    auto& mPhUdp   = M.histogram("dgs_zone_phase_udp_ms",   "Tick phase: reading/processing client UDP", phaseBuckets);
+    auto& mPhVal   = M.histogram("dgs_zone_phase_val_ms",   "Tick phase: validator verdicts + timeouts", phaseBuckets);
+    auto& mPhHead  = M.histogram("dgs_zone_phase_head_ms",  "Tick phase: messages from the head", phaseBuckets);
+    auto& mPhSim   = M.histogram("dgs_zone_phase_sim_ms",   "Tick phase: GC + module step", phaseBuckets);
+    auto& mPhXfer  = M.histogram("dgs_zone_phase_xfer_ms",  "Tick phase: handoffs + ghost deltas", phaseBuckets);
+    auto& mPhBcast = M.histogram("dgs_zone_phase_bcast_ms", "Tick phase: broadcast to clients/observers", phaseBuckets);
+    auto& mPhRest  = M.histogram("dgs_zone_phase_rest_ms",  "Tick phase: metrics/status to the head", phaseBuckets);
+
     DGS::UDPSocket udp_zone_node;
     DGS::TCPSocket tcp_zone_node;
 
@@ -499,11 +702,11 @@ int main()
     std::map<uint32_t, uint64_t>              handoffLastTry;   // uuid → last handoff attempt (at-least-once)
     uint64_t lastStepMs = 0;
 
-    const char* headHost  = std::getenv("HEAD_SERVER_HOST") ? std::getenv("HEAD_SERVER_HOST") : "head-server";
-    int         headPort  = std::atoi(std::getenv("HEAD_SERVER_PORT") ? std::getenv("HEAD_SERVER_PORT") : "42424");
-    const char* zoneAddr  = std::getenv("MY_POD_IP")        ? std::getenv("MY_POD_IP")        : "127.0.0.1";
-    int         udpPort   = std::atoi(std::getenv("ZONE_UDP_PORT")    ? std::getenv("ZONE_UDP_PORT")    : "42425");
-    int32_t     threshold = std::atoi(std::getenv("GHOST_THRESHOLD")  ? std::getenv("GHOST_THRESHOLD")  : "1");
+    const char* headHost  = DGS::envOr("HEAD_SERVER_HOST", "head-server");
+    int         headPort  = std::atoi(DGS::envOr("HEAD_SERVER_PORT", "24424"));
+    const char* zoneAddr  = DGS::envOr("MY_POD_IP", "127.0.0.1");
+    int         udpPort   = std::atoi(DGS::envOr("ZONE_UDP_PORT", "24425"));
+    int32_t     threshold = std::atoi(DGS::envOr("GHOST_THRESHOLD", "1"));
 
     if (!udp_zone_node.bind(udpPort))
     {
@@ -512,9 +715,16 @@ int main()
     }
     std::cout << "[ZoneNode] UDP listening on :" << udpPort << std::endl;
 
-    // SO_RCVTIMEO on UDP so the tick never blocks
-    struct timeval tvUDP { 0, 10000 }; // 10ms
-    setsockopt(udp_zone_node.getSocketFD(), SOL_SOCKET, SO_RCVTIMEO, &tvUDP, sizeof(tvUDP));
+    // NON-BLOCKING UDP. ⚠️ It used to be SO_RCVTIMEO 10 ms, "so the tick never blocks" — but a receive
+    // that WAITS for the next datagram turns "drain what is queued" into "follow the traffic in real
+    // time": with players sending continuously the queue is never empty for 10 ms, so each tick's drain
+    // kept waiting for the next datagram up to ZONE_UDP_DRAIN_MAX of them. Found with the per-phase
+    // histograms (stress_cluster.py): the UDP phase at p99 33 ms with 64 players, the tick 20 % over
+    // budget. The tick's own sleep is what paces the loop; ingest only takes what is already there.
+    {
+        const int ufd = udp_zone_node.getSocketFD();
+        fcntl(ufd, F_SETFL, fcntl(ufd, F_GETFL, 0) | O_NONBLOCK);
+    }
 
     auto connectToHead = [&]() -> bool {
         tcp_zone_node = DGS::TCPSocket();
@@ -533,11 +743,55 @@ int main()
         }
     };
 
-    connectToHead();
+    connectToHead();   // start-up only: a zone with no head has never been told anything, so it waits
+
+    // The world clock, followed in the background (never blocks the tick; see world_clock.h).
+    z_world.start(DGS::envOr("WORLD_HOST", "world"), std::atoi(DGS::envOr("WORLD_PORT", "24431")), "ZoneNode");
+
+    // ⚠️ RECONNECTING TO THE HEAD MUST NOT STOP THE TICK. Both in-tick reconnect paths used to call
+    // `connectToHead()` above — an UNBOUNDED loop of `connect` + `sleep(3)` — so the moment the head went
+    // away the zone stopped simulating and stopped broadcasting to its players until the head came
+    // back. "A node must keep ticking whether or not its dependencies are up" is the rule this node
+    // already follows for the validator and the database; the head was the exception.
+    //
+    // It stayed hidden because a head that is gone but whose PORT is still open (a hung head, or the
+    // test's fake that stops reading) completes the TCP handshake from the kernel backlog, so `connect`
+    // "succeeded" at once. TLS made it visible: the TLS handshake needs the head inside `accept()`, so
+    // each attempt took the full 3 s default deadline, and `handoff_e2e` C saw the zone broadcast 0
+    // entities while the head was down. Now: one bounded attempt (`HEAD_CONNECT_MS`) per
+    // `HEAD_RETRY_MS`, backing off to 30 s, and the tick carries on in between.
+    const int      HEAD_CONNECT_MS   = std::atoi(DGS::envOr("HEAD_CONNECT_MS", "300"));
+    const uint64_t HEAD_RETRY_MS     = (uint64_t)std::atoi(DGS::envOr("HEAD_RETRY_MS", "1000"));
+    const uint64_t HEAD_RETRY_MAX_MS = 30000;
+    bool     headUp        = true;
+    uint64_t headNextTryMs = 0;
+    uint64_t headBackoffMs = HEAD_RETRY_MS;
+    auto headLost = [&](const char* why) {
+        if (!headUp) return;
+        std::cerr << "[ZoneNode] " << why << " -> reconnecting in the background (the tick goes on)" << std::endl;
+        headUp = false;
+        headNextTryMs = 0;
+        headBackoffMs = HEAD_RETRY_MS;
+    };
+    auto tryReconnectHead = [&]() {
+        if (headUp || nowMs() < headNextTryMs) return;
+        tcp_zone_node = DGS::TCPSocket();
+        if (tcp_zone_node.connect(headHost, headPort, HEAD_CONNECT_MS))
+        {
+            DGS::sendAuth(tcp_zone_node);
+            struct timeval tvTCP { 0, 100000 };
+            setsockopt(tcp_zone_node.getSocketFD(), SOL_SOCKET, SO_RCVTIMEO, &tvTCP, sizeof(tvTCP));
+            std::cout << "[ZoneNode] Reconnected to HeadServer" << std::endl;
+            headUp = true;
+            return;
+        }
+        headNextTryMs = nowMs() + headBackoffMs;
+        headBackoffMs = std::min(headBackoffMs * 2, HEAD_RETRY_MAX_MS);
+    };
 
     // ---- P2: validation request-ack against the VALIDATOR ----
-    const char* validHost = std::getenv("VALIDATOR_HOST")     ? std::getenv("VALIDATOR_HOST")     : "validador";
-    int         validPort = std::atoi(std::getenv("VALIDATOR_TCP_PORT") ? std::getenv("VALIDATOR_TCP_PORT") : "42428");
+    const char* validHost = DGS::envOr("VALIDATOR_HOST", "validador");
+    int         validPort = std::atoi(DGS::envOr("VALIDATOR_TCP_PORT", "24428"));
     DGS::TCPSocket tcp_validator;
 
     // BOUNDED AND SPACED retry. It used to reconnect on EVERY timeout with an unbounded `connect`, and
@@ -547,17 +801,17 @@ int main()
     // NOT ONE metric nor status report — it went blind precisely when something was wrong.
     uint64_t lastValidatorTryMs = 0;
     const uint64_t VALIDATOR_RETRY_MS =
-        (uint64_t)std::atoi(std::getenv("VALIDATOR_RETRY_MS") ? std::getenv("VALIDATOR_RETRY_MS") : "2000");
+        (uint64_t)std::atoi(DGS::envOr("VALIDATOR_RETRY_MS", "2000"));
     // Wait between retries: grows on failure, resets on success. Without the growth an UNREACHABLE
     // validator (packets dropped, not refused) costs `VALIDATOR_CONNECT_MS` every `VALIDATOR_RETRY_MS`
     // forever — 25 % of the tick thrown away indefinitely.
     uint64_t validatorRetryMs = VALIDATOR_RETRY_MS;
     const uint64_t VALIDATOR_RETRY_MAX_MS = (uint64_t)std::atoi(
-        std::getenv("VALIDATOR_RETRY_MAX_MS") ? std::getenv("VALIDATOR_RETRY_MAX_MS") : "30000");
+        DGS::envOr("VALIDATOR_RETRY_MAX_MS", "30000"));
     // 500 ms: a deadline that is actually short. This `connect` lives INSIDE the tick, so its worst case
     // is time the node spends serving nobody.
     const int VALIDATOR_CONNECT_MS =
-        std::atoi(std::getenv("VALIDATOR_CONNECT_MS") ? std::getenv("VALIDATOR_CONNECT_MS") : "500");
+        std::atoi(DGS::envOr("VALIDATOR_CONNECT_MS", "500"));
 
     auto connectToValidator = [&]() -> bool {
         lastValidatorTryMs = nowMs();
@@ -582,8 +836,8 @@ int main()
     // it applies what the social node tells it (bans/permissions → banned players are blocked at entry).
     // The local chat channel is emitted by the zone through spatial interest; every other channel is
     // routed by the social node (subscription fan-out).
-    const char* socialHost = std::getenv("SOCIAL_HOST") ? std::getenv("SOCIAL_HOST") : "social";
-    int         socialPort = std::atoi(std::getenv("SOCIAL_TCP_PORT") ? std::getenv("SOCIAL_TCP_PORT") : "42430");
+    const char* socialHost = DGS::envOr("SOCIAL_HOST", "social");
+    int         socialPort = std::atoi(DGS::envOr("SOCIAL_TCP_PORT", "24430"));
     DGS::TCPSocket tcp_social;
     if (tcp_social.connect(socialHost, socialPort))
     {
@@ -609,14 +863,14 @@ int main()
     struct ObserverEntry { std::pair<std::string, int> endpoint; uint64_t leaseUntilMs; };
     std::map<std::string, ObserverEntry> observers;
     const uint64_t OBSERVER_LEASE_MS =
-        (uint64_t)std::atoi(std::getenv("OBSERVER_LEASE_MS") ? std::getenv("OBSERVER_LEASE_MS") : "5000");
+        (uint64_t)std::atoi(DGS::envOr("OBSERVER_LEASE_MS", "5000"));
     // Shared secret an observer must present. NO DEFAULT ON PURPOSE: a default would be published in
     // this file and would therefore be no secret, and an operator who never sets one would be running
     // with the feed wide open while believing it was protected. Unset means observers are refused.
     const std::string observeToken =
-        std::getenv("DGS_OBSERVE_TOKEN") ? std::getenv("DGS_OBSERVE_TOKEN") : "";
+        DGS::envOr("DGS_OBSERVE_TOKEN", "");
     const size_t OBSERVER_MAX =
-        (size_t)std::atoi(std::getenv("OBSERVER_MAX") ? std::getenv("OBSERVER_MAX") : "8");
+        (size_t)std::atoi(DGS::envOr("OBSERVER_MAX", "8"));
     std::cout << "[ZoneNode] observers: "
               << (observeToken.empty() ? "DISABLED (DGS_OBSERVE_TOKEN unset)"
                                        : "token required, max " + std::to_string(OBSERVER_MAX))
@@ -626,13 +880,13 @@ int main()
     // How long an un-acked handoff waits before being re-sent. It is a retry, not a spin: the entity
     // stays owned and simulated here in the meantime.
     const uint64_t HANDOFF_RETRY_MS =
-        (uint64_t)std::atoi(std::getenv("HANDOFF_RETRY_MS") ? std::getenv("HANDOFF_RETRY_MS") : "1000");
+        (uint64_t)std::atoi(DGS::envOr("HANDOFF_RETRY_MS", "1000"));
 
     // How far a player is told about. 0 = tell everybody about everything, which is what the capacity
     // numbers in the README were measured against.
     // Same as the social node's per-uuid limit: one person, one voice, at a human rate.
     const uint64_t LOCAL_CHAT_RATE_MS =
-        (uint64_t)std::atoi(std::getenv("CHAT_RATE_MS") ? std::getenv("CHAT_RATE_MS") : "500");
+        (uint64_t)std::atoi(DGS::envOr("CHAT_RATE_MS", "500"));
 
     // El techo de velocidad de un JUGADOR, en metros por segundo, y es del servidor porque el cliente
     // no puede declarar el numero con el que se le juzga (ver la nota en la entrada UDP). Por defecto
@@ -640,10 +894,10 @@ int main()
     // por debajo de un teleport. Un juego con vehiculos tendra que subirlo, y ese es exactamente el
     // tipo de decision que pertenece al despliegue y no al jugador.
     const float CLIENT_MAX_SPEED_MPS =
-        (float)std::atof(std::getenv("CLIENT_MAX_SPEED_MPS") ? std::getenv("CLIENT_MAX_SPEED_MPS") : "150");
+        (float)std::atof(DGS::envOr("CLIENT_MAX_SPEED_MPS", "150"));
 
     const float INTEREST_RADIUS_M =
-        (float)std::atof(std::getenv("INTEREST_RADIUS_M") ? std::getenv("INTEREST_RADIUS_M") : "0");
+        (float)std::atof(DGS::envOr("INTEREST_RADIUS_M", "0"));
 
     uint32_t reqSeq      = 1;
     uint32_t statSent    = 0;
@@ -709,15 +963,15 @@ int main()
     // is 50x the circumference of the Earth.
     // ⚠️ THE MAXIMA ARE NOT const: CMD_TRANSFER_SERVER (a SPLIT) shrinks one of them at runtime, and
     // which one depends on the axis the orchestrator chose. See the PKT_COMMAND handler.
-    int32_t       xMin = std::atoi(std::getenv("CHUNK_X_MIN") ? std::getenv("CHUNK_X_MIN") : "-1000000");
-    int32_t       xMax = std::atoi(std::getenv("CHUNK_X_MAX") ? std::getenv("CHUNK_X_MAX") : "1000000");
-    int32_t       yMin = std::atoi(std::getenv("CHUNK_Y_MIN") ? std::getenv("CHUNK_Y_MIN") : "-1000000");
-    int32_t       yMax = std::atoi(std::getenv("CHUNK_Y_MAX") ? std::getenv("CHUNK_Y_MAX") : "1000000");
-    int32_t       zMin = std::atoi(std::getenv("CHUNK_Z_MIN") ? std::getenv("CHUNK_Z_MIN") : "-1000000");
-    int32_t       zMax = std::atoi(std::getenv("CHUNK_Z_MAX") ? std::getenv("CHUNK_Z_MAX") : "1000000");
-    const float   csX  = (float)std::atof(std::getenv("CHUNK_SIZE_X") ? std::getenv("CHUNK_SIZE_X") : "1.0");
-    const float   csY  = (float)std::atof(std::getenv("CHUNK_SIZE_Y") ? std::getenv("CHUNK_SIZE_Y") : "1.0");
-    const float   csZ  = (float)std::atof(std::getenv("CHUNK_SIZE_Z") ? std::getenv("CHUNK_SIZE_Z") : "1.0");
+    int32_t       xMin = std::atoi(DGS::envOr("CHUNK_X_MIN", "-1000000"));
+    int32_t       xMax = std::atoi(DGS::envOr("CHUNK_X_MAX", "1000000"));
+    int32_t       yMin = std::atoi(DGS::envOr("CHUNK_Y_MIN", "-1000000"));
+    int32_t       yMax = std::atoi(DGS::envOr("CHUNK_Y_MAX", "1000000"));
+    int32_t       zMin = std::atoi(DGS::envOr("CHUNK_Z_MIN", "-1000000"));
+    int32_t       zMax = std::atoi(DGS::envOr("CHUNK_Z_MAX", "1000000"));
+    const float   csX  = (float)std::atof(DGS::envOr("CHUNK_SIZE_X", "1.0"));
+    const float   csY  = (float)std::atof(DGS::envOr("CHUNK_SIZE_Y", "1.0"));
+    const float   csZ  = (float)std::atof(DGS::envOr("CHUNK_SIZE_Z", "1.0"));
 
     // ── RESTORE FROM PERSISTENCE ────────────────────────────────────────────────────────────────
     // A zone used to start EMPTY, always. Everything the cluster had ever written to Mongo was
@@ -745,10 +999,9 @@ int main()
     //     expire. With `ZONE_PERSIST_MS=0` both went green, which is what identified it.
     // So every connect happens on a worker thread and the loop only ever touches a socket that is
     // already connected. A zone must start, and keep ticking, whether or not there is a database.
-    const char* persHost = std::getenv("PERSISTENCE_HOST") ? std::getenv("PERSISTENCE_HOST") : "persistence";
-    const int   persPort = std::atoi(std::getenv("PERSISTENCE_PORT") ? std::getenv("PERSISTENCE_PORT") : "42429");
-    const bool  restoreEnabled = !(std::getenv("ZONE_RESTORE") &&
-                                   std::string(std::getenv("ZONE_RESTORE")) == "0");
+    const char* persHost = DGS::envOr("PERSISTENCE_HOST", "persistence");
+    const int   persPort = std::atoi(DGS::envOr("PERSISTENCE_PORT", "24429"));
+    const bool  restoreEnabled = !(std::string(DGS::envOr("ZONE_RESTORE", "")) == "0");
 
     DGS::TCPSocket tcp_persistence;
     bool     persistenceUp = false;
@@ -787,8 +1040,7 @@ int main()
                 range.chunkXMin = xMin; range.chunkXMax = xMax;
                 range.chunkYMin = yMin; range.chunkYMax = yMax;
                 range.chunkZMin = zMin; range.chunkZMax = zMax;
-                range.limit     = (uint32_t)std::atoi(std::getenv("ZONE_RESTORE_MAX")
-                                                      ? std::getenv("ZONE_RESTORE_MAX") : "1024");
+                range.limit     = (uint32_t)std::atoi(DGS::envOr("ZONE_RESTORE_MAX", "1024"));
 
                 DGS::Packet req; req.packPersistRange(range);
                 sock->send(sock->getSocketFD(), req.getRawData(), req.getSize());
@@ -796,8 +1048,7 @@ int main()
                 // Read answers until the PKT_NONE terminator or the deadline. The terminator is what
                 // lets "this region is empty" be an ANSWER instead of a timeout. One receive is one
                 // packet: `TCPSocket` length-prefixes every message.
-                const int restoreMs = std::atoi(std::getenv("ZONE_RESTORE_MS")
-                                                ? std::getenv("ZONE_RESTORE_MS") : "2000");
+                const int restoreMs = std::atoi(DGS::envOr("ZONE_RESTORE_MS", "2000"));
                 uint8_t buf[8192];
                 const uint64_t deadline = nowMs() + (uint64_t)restoreMs;
                 bool done = false;
@@ -848,6 +1099,12 @@ int main()
     while (true)
     {
         const auto tickStart = std::chrono::steady_clock::now();
+        auto phaseT = tickStart;
+        auto phase = [&phaseT](DGS::Metrics::Histogram& h) {
+            const auto n = std::chrono::steady_clock::now();
+            h.observe(std::chrono::duration<double, std::milli>(n - phaseT).count());
+            phaseT = n;
+        };
 
         // The connected socket, and the restored world, arrive here — whenever the worker got round to
         // them. Taking them costs a mutex and nothing else: no resolving, no connecting, no waiting.
@@ -866,10 +1123,9 @@ int main()
             restoreMerged = true;
 
             std::vector<DGS::EntityTransfer> incoming;
-            { std::lock_guard<std::mutex> lk(linkMtx); incoming = std::move(restorePending); }
+            { std::lock_guard<std::mutex> lk(linkMtx); incoming.swap(restorePending); }   // defined-empty afterwards, unlike a moved-from vector
 
-            const uint64_t lease = (uint64_t)std::atoi(std::getenv("ENTITY_LEASE_MS")
-                                                       ? std::getenv("ENTITY_LEASE_MS") : "3000");
+            const uint64_t lease = (uint64_t)std::atoi(DGS::envOr("ENTITY_LEASE_MS", "3000"));
             int merged = 0, skipped = 0;
             for (const auto& e : incoming)
             {
@@ -909,8 +1165,9 @@ int main()
         //
         // Bounded on purpose: a flood must not let ingest starve the rest of the tick.
         const int UDP_DRAIN_MAX =
-            std::atoi(std::getenv("ZONE_UDP_DRAIN_MAX") ? std::getenv("ZONE_UDP_DRAIN_MAX") : "256");
-        for (int drained = 0; drained < UDP_DRAIN_MAX; ++drained)
+            std::atoi(DGS::envOr("ZONE_UDP_DRAIN_MAX", "256"));
+        const auto udpDrainUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
+        for (int drained = 0; drained < UDP_DRAIN_MAX && std::chrono::steady_clock::now() < udpDrainUntil; ++drained)
         {
             uint8_t udpBuf[sizeof(DGS::EntityTransfer)];
             std::string clientAddr;
@@ -918,6 +1175,30 @@ int main()
             int udpBytes = udp_zone_node.receive(udpBuf, sizeof(udpBuf), clientAddr, clientPort);
             if (udpBytes <= 0) break;               // nothing left waiting: on with the tick
             g_bytesRx += (uint64_t)udpBytes;
+
+            // ── WHO IS TALKING ───────────────────────────────────────────────────────────────────
+            // ⚠️ A CLIENT COULD SPEAK FOR ANYBODY. Every uplink carried a uuid the client chose, and the
+            // zone believed it: send another player's uuid and you moved THEM, chatted as them, acted as
+            // them. With per-session keys (DGS_UDP_MASTER) the datagram itself says who sealed it — the
+            // session id, bound into the AEAD tag, and only the holder of that session's key (issued by
+            // the login, session id == the player's uuid) can produce it. So with sessions on, an uplink
+            // may only speak for ITS session's uuid (and for the vehicles that uuid drives); the GROUP
+            // key, which every client holds to read the broadcast, proves nothing and is refused for
+            // anything a player says. Without DGS_UDP_MASTER the zone cannot tell players apart and says
+            // so once at start-up (dev clusters only).
+            static const bool enforceSessions = DGS::udpSessionsEnforced();
+            static const bool saidOnce = [] {
+                if (!DGS::udpSessionsEnforced())
+                    std::cout << "[ZoneNode] ⚠ DGS_UDP_MASTER unset: uplinks are NOT bound to a session -- "
+                                 "any client can speak for any uuid (dev only)" << std::endl;
+                return true;
+            }();
+            (void)saidOnce;
+            const uint32_t speaker = DGS::udpLastSession();   // 0 = group key / clear: nobody in particular
+            auto speaksFor = [&](uint32_t uuid) -> bool {
+                if (!enforceSessions) return true;
+                return speaker != 0 && speaker == uuid;
+            };
 
             // ⚠️ QUE LLEGA, cuando hay que averiguar por que algo no pasa. Un datagrama de un tipo
             // que esta cadena no reconoce se ignora en silencio, asi que "no llego" y "llego y no lo
@@ -1027,6 +1308,7 @@ int main()
                 } catch (const std::exception&) { statRejected++; continue; }
 
                 if (cm.channel != DGS::CHAT_LOCAL) { statRejected++; continue; }   // not ours
+                if (!speaksFor(cm.uuid)) { statRejected++; continue; }               // chatting as someone else
 
                 // The ban list this zone already keeps for movement applies to speech as well: a
                 // banned player who cannot enter the world has no business being heard in it.
@@ -1103,6 +1385,12 @@ int main()
                 // solo se registraba al recibir su ENTIDAD, y una peticion no es una entidad: quien
                 // pedia algo sin haberse movido antes no existia para el mapa de clientes, asi que el
                 // veredicto no tenia destino. Medido: el rechazo no llegaba nunca.
+                if (!speaksFor(a.actor))
+                {
+                    std::cout << "[ZoneNode] ACCION RECHAZADA: actor " << a.actor << " no es quien la sella (sesion "
+                              << speaker << ")" << std::endl;
+                    statRejected++; continue;
+                }
                 clientMap[a.actor] = { clientAddr, clientPort };
 
                 // Un baneado no pide nada.
@@ -1117,7 +1405,11 @@ int main()
                 if (a.action != DGS::ACTION_PLACE &&
                     a.action != DGS::ACTION_DROP &&
                     a.action != DGS::ACTION_REMOVE &&
-                    a.action != DGS::ACTION_MOVE)
+                    a.action != DGS::ACTION_MOVE &&
+                    a.action != DGS::ACTION_JOIN &&
+                    a.action != DGS::ACTION_SPLIT &&
+                    a.action != DGS::ACTION_CONTROL &&
+                    a.action != DGS::ACTION_RELEASE)
                 {
                     std::cout << "[ZoneNode] ACCION RECHAZADA: verbo " << a.action << " desconocido"
                               << std::endl;
@@ -1132,7 +1424,88 @@ int main()
                 // mundo. Sin esto, un uuid inventado se convierte en una peticion valida sobre la
                 // entidad de otro: bastaria con acertar un numero para borrar a un jugador.
                 DGS::EntityTransfer* victim = nullptr;
-                if (!creates)
+                const bool joint = (a.action == DGS::ACTION_JOIN || a.action == DGS::ACTION_SPLIT);
+                const bool control = (a.action == DGS::ACTION_CONTROL || a.action == DGS::ACTION_RELEASE);
+                uint32_t joinOther = 0;
+                if (control)
+                {
+                    // TOMAR LOS MANDOS de un objeto del mundo (y de su grupo). Lo que se conduce es un
+                    // objeto del mundo; quien conduce es un jugador que ESTA aqui, junto a el; y unos
+                    // mandos los tiene una sola persona a la vez.
+                    static const float CONTROL_MAX_M = (float)std::atof(DGS::envOr("CONTROL_MAX_M", "10"));
+                    const DGS::EntityTransfer* me = nullptr;
+                    for (auto& ent : entities)
+                    {
+                        if (ent.uuid == a.target) victim = &ent;
+                        if (ent.uuid == a.actor) me = &ent;
+                    }
+                    const uint32_t key = victim ? g_joints.rootOf(victim->uuid) : 0;
+                    auto held = g_controllers.find(key);
+                    const char* why = nullptr;
+                    if (!victim || !(victim->state & DGS::STATE_WORLD_OWNED)) why = "no es un objeto del mundo de esta zona";
+                    else if (a.action == DGS::ACTION_RELEASE)
+                    {
+                        if (held == g_controllers.end() || held->second != a.actor) why = "no tiene esos mandos";
+                    }
+                    else if (!me) why = "quien conduce no esta en esta zona";
+                    else if (held != g_controllers.end() && held->second != a.actor) why = "otro ya tiene los mandos";
+                    else
+                    {
+                        const double dx = (double)(me->chunkX - victim->chunkX) * csX + me->pos[0] - victim->pos[0];
+                        const double dy = (double)(me->chunkY - victim->chunkY) * csY + me->pos[1] - victim->pos[1];
+                        const double dz = (double)(me->chunkZ - victim->chunkZ) * csZ + me->pos[2] - victim->pos[2];
+                        if (dx * dx + dy * dy + dz * dz > (double)CONTROL_MAX_M * CONTROL_MAX_M) why = "demasiado lejos de los mandos";
+                    }
+                    if (why)
+                    {
+                        std::cout << "[ZoneNode] ACCION RECHAZADA: " << (a.action == DGS::ACTION_CONTROL ? "CONTROL " : "RELEASE ")
+                                  << a.target << " por " << a.actor << ": " << why << std::endl;
+                        statRejected++;
+                        continue;
+                    }
+                }
+                else if (joint)
+                {
+                    // UNIR / SEPARAR (group.h). Lo que se une son CUERPOS — un vehiculo es UNA entidad
+                    // con sus piezas dentro de su payload — y un jugador no es pieza de nada. Las dos
+                    // tienen que existir AQUI (las dos son de esta zona), y estar cerca: enganchar un
+                    // remolque que esta en la otra punta del mapa no es enganchar.
+                    if (a.dataSize >= 4) std::memcpy(&joinOther, a.data, 4);
+                    DGS::EntityTransfer* other = nullptr;
+                    for (auto& ent : entities)
+                    {
+                        if (ent.uuid == a.target) victim = &ent;
+                        if (joinOther && ent.uuid == joinOther) other = &ent;
+                    }
+                    const char* why = nullptr;
+                    if (!victim) why = "el objetivo no existe aqui";
+                    else if (victim->type == DGS::ENT_PLAYER) why = "un jugador no es parte de nada";
+                    else if (a.action == DGS::ACTION_JOIN)
+                    {
+                        static const float JOIN_MAX_M = (float)std::atof(DGS::envOr("JOIN_MAX_M", "20"));
+                        if (!other) why = "la otra entidad no existe aqui";
+                        else if (other->type == DGS::ENT_PLAYER || other->uuid == victim->uuid) why = "union invalida";
+                        else
+                        {
+                            const double dx = (double)(other->chunkX - victim->chunkX) * csX + other->pos[0] - victim->pos[0];
+                            const double dy = (double)(other->chunkY - victim->chunkY) * csY + other->pos[1] - victim->pos[1];
+                            const double dz = (double)(other->chunkZ - victim->chunkZ) * csZ + other->pos[2] - victim->pos[2];
+                            if (dx * dx + dy * dy + dz * dz > (double)JOIN_MAX_M * JOIN_MAX_M) why = "demasiado lejos para unirse";
+                            else if (g_joints.component(victim->uuid).size() + g_joints.component(other->uuid).size()
+                                     > DGS::MAX_GROUP_MEMBERS && !g_joints.component(victim->uuid).count(other->uuid))
+                                why = "el grupo seria demasiado grande";
+                        }
+                    }
+                    else if (!g_joints.isGrouped(victim->uuid)) why = "no esta unido a nada";
+                    if (why)
+                    {
+                        std::cout << "[ZoneNode] ACCION RECHAZADA: " << (a.action == DGS::ACTION_JOIN ? "JOIN " : "SPLIT ")
+                                  << a.target << "/" << joinOther << ": " << why << std::endl;
+                        statRejected++;
+                        continue;
+                    }
+                }
+                else if (!creates && !control)
                 {
                     for (auto& ent : entities)
                         if (ent.uuid == a.target) { victim = &ent; break; }
@@ -1248,6 +1621,7 @@ int main()
                     pv.pendingAction = a.action;
                     pv.actor         = a.actor;
                     pv.clientReqId   = a.requestId;
+                    pv.joinOther     = joinOther;
                     pendingValid[req.requestId] = pv;
                     statSent++;
                     std::cout << "[ZoneNode] ACCION " << a.action << " pedida por " << a.actor
@@ -1294,6 +1668,84 @@ int main()
                 // transform nunca llegaba por el enlace UDP (clave equivocada, familia de socket,
                 // cliente apuntando a otro head) la zona guardaba silencio y el "entidades 0" parecia un
                 // fallo del viewer cuando era que nadie habia llegado. Solo la primera vez que aparece.
+                // ── DRIVING A WORLD OBJECT ────────────────────────────────────────────────────────────
+                // ⚠️ AN UPDATE FOR A WORLD OBJECT'S UUID USED TO BE TAKEN AS THE SENDER'S OWN PLAYER:
+                // registered under that sender, turned into ENT_PLAYER, the STATE_WORLD_OWNED bit
+                // stripped — so any client that knew a crate's (or a truck's) uuid could take it over.
+                // Now such an update is accepted ONLY from the endpoint of the player who holds its
+                // controls (ACTION_CONTROL, for the object's group), judged against the VEHICLE speed
+                // cap, and it keeps being a world object. From anyone else it is rejected.
+                {
+                    DGS::EntityTransfer* obj = nullptr;
+                    for (auto& ent : entities)
+                        if (ent.uuid == e.uuid && (ent.state & DGS::STATE_WORLD_OWNED)) { obj = &ent; break; }
+                    if (obj)
+                    {
+                        static const float VEHICLE_MAX_SPEED_MPS = (float)std::atof(DGS::envOr("VEHICLE_MAX_SPEED_MPS", "120"));
+                        auto ctl = g_controllers.find(g_joints.rootOf(e.uuid));
+                        auto cep = ctl == g_controllers.end() ? clientMap.end() : clientMap.find(ctl->second);
+                        if (cep == clientMap.end() || cep->second.first != clientAddr || cep->second.second != clientPort ||
+                            !speaksFor(ctl->second))
+                        {
+                            static uint64_t said = 0;
+                            if (said++ < 16)
+                                std::cout << "[ZoneNode] update for world object " << e.uuid
+                                          << " from someone who does not drive it -> rejected" << std::endl;
+                            statRejected++;
+                            continue;
+                        }
+                        e.type  = obj->type;                                     // it stays what the server says
+                        e.state = (DGS::EntityState)(e.state | DGS::STATE_WORLD_OWNED);
+                        e.stats = obj->stats;
+                        e.stats.speed[0] = e.stats.speed[1] = e.stats.speed[2] = VEHICLE_MAX_SPEED_MPS;
+                        const uint64_t nowV = nowMs();
+                        auto lp = lastPosition.find(e.uuid);
+                        if (lp != lastPosition.end())
+                        {
+                            const float dtV = (nowV - lp->second.tsMs) / 1000.0f;
+                            if (!s1Plausible(e, csX, csY, csZ, lp->second, dtV))
+                            {
+                                statRejected++;
+                                std::cout << "[ZoneNode] S1 blocked VEHICLE uuid=" << e.uuid << std::endl;
+                                continue;
+                            }
+                        }
+                        const float keepBudget = lp != lastPosition.end() ? lp->second.budgetM : 0.0f;
+                        lastPosition[e.uuid] = { e.chunkX * csX + e.pos[0], e.chunkY * csY + e.pos[1],
+                                                 e.chunkZ * csZ + e.pos[2], VEHICLE_MAX_SPEED_MPS, nowV, keepBudget };
+                        if (e.dataSize == 0) { e.dataSize = obj->dataSize; std::memcpy(e.data, obj->data, obj->dataSize); }
+                        *obj = e;
+                        entityOwnedUntil[e.uuid] = nowV + (uint64_t)std::atoi(DGS::envOr("ENTITY_LEASE_MS", "3000"));
+                        continue;
+                    }
+                }
+
+                if (!speaksFor(e.uuid))
+                {
+                    static uint64_t said = 0;
+                    if (said++ < 16)
+                        std::cout << "[ZoneNode] update for uuid " << e.uuid << " sealed by session " << speaker
+                                  << " -> rejected (a client speaks only for itself)" << std::endl;
+                    statRejected++;
+                    continue;
+                }
+                // ⚠️ AN UPDATE FROM OUTSIDE THIS ZONE FOR A PLAYER IT DOES NOT HAVE IS NOT ADOPTED. A client
+                // keeps reporting to the zone it is leaving for a moment after crossing (that report is
+                // what triggers the handoff). Once this zone handed the player off and let go (ack), the
+                // NEXT report re-created it here — out of bounds — so it was handed off again, and again:
+                // measured by stress_cluster.py, ~6 handoffs per border crossing (3 998 for 666). A zone
+                // hands off the players it HAS; one outside its box that it does not have belongs to
+                // whoever owns that chunk, and is not this zone's to take.
+                {
+                    const bool outside = e.chunkX < xMin || e.chunkX > xMax || e.chunkY < yMin ||
+                                         e.chunkY > yMax || e.chunkZ < zMin || e.chunkZ > zMax;
+                    if (outside)
+                    {
+                        bool have = false;
+                        for (const auto& ent : entities) if (ent.uuid == e.uuid) { have = true; break; }
+                        if (!have) { statRejected++; continue; }
+                    }
+                }
                 const bool isNewPlayer = clientMap.count(e.uuid) == 0;
                 clientMap[e.uuid] = { clientAddr, clientPort };
                 if (isNewPlayer)
@@ -1359,6 +1811,7 @@ int main()
                         req.moduleId   = 0;       // project-defined (SAME via GAME_MODULE_SO)
                         req.kind       = 0;       // move
                         req.entity     = e;
+                        req.entity.dataSize = 0;  // a MOVE is judged on position/speed: the payload stays home
                         req.lastGX     = pit->second.gx;
                         req.lastGY     = pit->second.gy;
                         req.lastGZ     = pit->second.gz;
@@ -1439,14 +1892,21 @@ int main()
                     if (!found) entities.push_back(e);
 
                     // §3.6: I AM the owning zone of this entity (I cover its chunk) while it reports.
-                    entityOwnedUntil[e.uuid] = now + (uint64_t)std::atoi(std::getenv("ENTITY_LEASE_MS") ? std::getenv("ENTITY_LEASE_MS") : "3000");
+                    entityOwnedUntil[e.uuid] = now + (uint64_t)std::atoi(DGS::envOr("ENTITY_LEASE_MS", "3000"));
                     lastActiveSeen[e.uuid]   = now;
                 }
             }
         }
 
+        phase(mPhUdp);
         // Receive the Validator's ACK (request-ack P2)
-        if (validated)
+        // ⚠️ SAME BUG AS THE HEAD LINK: ONE VERDICT READ PER TICK. The zone asks the validator up to
+        // ~33 times a second per player and read 60 answers a second in total, so with 32 players the
+        // verdicts piled up in the socket, expired as "validation UNANSWERED" (1 302 in 8 s, measured by
+        // stress_cluster.py), tripped the circuit breaker, and the tick sat at p99 33 ms. Drained now,
+        // bounded by time like the head's.
+        const auto valDrainUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+        for (int valMsgs = 0; validated && valMsgs < 1024; ++valMsgs)
         {
             DGS::Packet ackP;
             uint8_t ackBuf[128];
@@ -1454,7 +1914,8 @@ int main()
                      ? tcp_validator.receive(tcp_validator.getSocketFD(), ackBuf, sizeof(ackBuf))
                      : -1;
             if (av > 0) g_bytesRx += (uint64_t)av;
-            if (av > 0)
+            if (av <= 0) break;
+            if (std::chrono::steady_clock::now() > valDrainUntil) valMsgs = 1023;   // last one this tick
             {
                 ackP.setBuffer(ackBuf, av);
                 if (ackP.getType() == DGS::PKT_VALIDATE_ACK)
@@ -1468,6 +1929,7 @@ int main()
                         const uint16_t it2Action = it->second.pendingAction;
                         const uint32_t it2Actor  = it->second.actor;
                         const uint32_t it2ReqId  = it->second.clientReqId;
+                        const uint32_t it2Other  = it->second.joinOther;
                         const DGS::EntityTransfer appliedEntity = it->second.entity;
                         pendingValid.erase(it);
 
@@ -1500,6 +1962,7 @@ int main()
                                       << " weight=" << ack_.weight << std::endl;
                             statViolations++;
                             // Evict from the local registry
+                            g_joints.removeAll(uuid);
                             for (auto ite = entities.begin(); ite != entities.end();)
                                 if (ite->uuid == uuid) ite = entities.erase(ite);
                                 else ++ite;
@@ -1508,10 +1971,49 @@ int main()
                         else
                         {
                             // Una accion pendiente: AHORA existe, y no antes.
-                            if (it2Apply)
+                            if (it2Apply && (it2Action == DGS::ACTION_CONTROL || it2Action == DGS::ACTION_RELEASE))
+                            {
+                                const uint32_t key = g_joints.rootOf(appliedEntity.uuid);
+                                if (it2Action == DGS::ACTION_CONTROL) g_controllers[key] = it2Actor;
+                                else
+                                {
+                                    auto h = g_controllers.find(key);
+                                    if (h != g_controllers.end() && h->second == it2Actor) g_controllers.erase(h);
+                                }
+                                std::cout << "[ZoneNode] ACCION ACEPTADA: " << (it2Action == DGS::ACTION_CONTROL ? "CONTROL " : "RELEASE ")
+                                          << key << " por " << it2Actor << std::endl;
+                            }
+                            else if (it2Apply && it2Action == DGS::ACTION_JOIN)
+                            {
+                                const uint32_t ra = g_joints.rootOf(appliedEntity.uuid), rb = g_joints.rootOf(it2Other);
+                                const bool ok = g_joints.join(appliedEntity.uuid, it2Other);
+                                // The controls belong to the GROUP (its root): if a joined group had a
+                                // driver under its old root, they move to the new root.
+                                const uint32_t nr = g_joints.rootOf(appliedEntity.uuid);
+                                for (uint32_t old : { ra, rb })
+                                {
+                                    auto h = g_controllers.find(old);
+                                    if (ok && old != nr && h != g_controllers.end())
+                                    {
+                                        if (!g_controllers.count(nr)) g_controllers[nr] = h->second;
+                                        g_controllers.erase(h);
+                                    }
+                                }
+                                std::cout << "[ZoneNode] ACCION ACEPTADA: JOIN " << appliedEntity.uuid << " + " << it2Other
+                                          << (ok ? " -> grupo de raiz " : " -> NO unidos (limite) raiz ")
+                                          << g_joints.rootOf(appliedEntity.uuid) << std::endl;
+                            }
+                            else if (it2Apply && it2Action == DGS::ACTION_SPLIT)
+                            {
+                                if (it2Other) g_joints.split(appliedEntity.uuid, it2Other);
+                                else          g_joints.removeAll(appliedEntity.uuid);
+                                std::cout << "[ZoneNode] ACCION ACEPTADA: SPLIT " << appliedEntity.uuid << std::endl;
+                            }
+                            else if (it2Apply)
                             {
                                 if (it2Action == DGS::ACTION_REMOVE)
                                 {
+                                    g_joints.removeAll(appliedEntity.uuid);
                                     for (auto ie = entities.begin(); ie != entities.end();)
                                         if (ie->uuid == appliedEntity.uuid) ie = entities.erase(ie);
                                         else ++ie;
@@ -1532,7 +2034,7 @@ int main()
                                     // vivo y lo que lo hace persistible; el lease solo tiene que no
                                     // nacer caducado, o toda comprobacion de propiedad dice que no.
                                     entityOwnedUntil[appliedEntity.uuid] = nowMs() + (uint64_t)std::atoi(
-                                        std::getenv("ENTITY_LEASE_MS") ? std::getenv("ENTITY_LEASE_MS") : "3000");
+                                        DGS::envOr("ENTITY_LEASE_MS", "3000"));
                                     std::cout << "[ZoneNode] ACCION ACEPTADA: "
                                               << (replaced ? "movido" : "creado") << " uuid="
                                               << appliedEntity.uuid << std::endl;
@@ -1664,27 +2166,81 @@ int main()
             }
         }
 
+        phase(mPhVal);
         // Receive TCP from the HeadServer
+        //
+        // ⚠️ IT READ ONE MESSAGE PER TICK. At 60 Hz that is 60 messages a second from the head — handoff
+        // acks, entities routed in, reassigns, ghost deltas — and with players crossing zones that is not
+        // enough: found by tools/stress/stress_cluster.py with only 32 players crossing every ~0.7 s, the
+        // head had answered 1 826 REASSIGNs and the zones had read ~50 of the acks. The rest waited in the
+        // socket, the zones re-sent every 300 ms (more traffic), and the tick went to p99 33 ms. Now the
+        // queue is DRAINED each tick, bounded by time so a flood cannot stretch the tick either.
+        // And the buffer was 8 KB: a PKT_GROUP_HANDOFF with 8 vehicles is over 30 KB.
+        static std::vector<uint8_t> tcpBufV(DGS::MAX_PACKET_SIZE);
+        uint8_t* tcpBuf = tcpBufV.data();
+        const auto headDrainUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(3);
+        for (int headMsgs = 0; headMsgs < 512; ++headMsgs)
         {
-            uint8_t tcpBuf[8192];
             // The head is the one that cost half the tick rate: 100 ms of waiting, every tick, for a
             // socket that is silent almost all the time.
             int bytes = readable(tcp_zone_node, tcp_zone_node.getSocketFD(), 0)
-                        ? tcp_zone_node.receive(tcp_zone_node.getSocketFD(), tcpBuf, sizeof(tcpBuf))
+                        ? tcp_zone_node.receive(tcp_zone_node.getSocketFD(), tcpBuf, tcpBufV.size())
                         : -1;
             if (bytes > 0) g_bytesRx += (uint64_t)bytes;
-            if (bytes == 0)
-            {
-                std::cerr << "[ZoneNode] HeadServer closed the connection. Reconnecting..." << std::endl;
-                connectToHead();
-            }
-            if (bytes > 0)
+            if (bytes == 0 && headUp) headLost("HeadServer closed the connection");
+            if (headMsgs == 0) tryReconnectHead();   // no-op while the link is up; one bounded attempt per retry period
+            if (bytes <= 0) break;
+            if (std::chrono::steady_clock::now() > headDrainUntil) headMsgs = 511;   // last one this tick
             {
                 DGS::Packet pRecv;
                 pRecv.setBuffer(tcpBuf, bytes);
 
                 switch (pRecv.getType())
                 {
+                    case DGS::PKT_GROUP_HANDOFF:
+                    {
+                        DGS::GroupHandoff g;
+                        if (!DGS::unpackGroupHandoff(pRecv, g)) break;   // malformed: drop it, stay up
+                        if (g.ack == 1)
+                        {
+                            // It reached its new owner: let go of the WHOLE group, at once.
+                            const std::set<uint32_t> members = g_joints.component(g.root);
+                            for (uint32_t u : members)
+                            {
+                                for (auto eit = entities.begin(); eit != entities.end();)
+                                    if (eit->uuid == u) eit = entities.erase(eit); else ++eit;
+                                entityOwnedUntil.erase(u);
+                                handoffLastTry.erase(u);
+                                lastPosition.erase(u);
+                            }
+                            for (uint32_t u : members) g_joints.removeAll(u);
+                            g_controllers.erase(g.root);
+                            std::cout << "[ZoneNode] group handoff ACKED for root " << g.root << " -> released "
+                                      << members.size() << " members" << std::endl;
+                        }
+                        else if (g.ack == 2)
+                            std::cout << "[ZoneNode] group of " << g.root << " has NO OWNER -> keeping it" << std::endl;
+                        else
+                        {
+                            // A group crossing INTO this zone: all of it, or (malformed) none of it.
+                            const uint64_t lease = nowMs() + (uint64_t)std::atoi(DGS::envOr("ENTITY_LEASE_MS", "3000"));
+                            for (const auto& m : g.members)
+                            {
+                                ghostEntities.erase(m.uuid);
+                                ghostLastSeen.erase(m.uuid);
+                                bool found = false;
+                                for (auto& existing : entities)
+                                    if (existing.uuid == m.uuid) { existing = m; found = true; break; }
+                                if (!found) entities.push_back(m);
+                                entityOwnedUntil[m.uuid] = lease;
+                            }
+                            g_joints.adopt(g.root, g.joints);
+                            if (g.controller) g_controllers[g.root] = g.controller;   // the driver came with it
+                            std::cout << "[ZoneNode] group of root " << g.root << " ARRIVED: " << g.members.size()
+                                      << " members, " << g.joints.size() << " joints" << std::endl;
+                        }
+                        break;
+                    }
                     case DGS::PKT_ENTITY_TRANSFER:
                     {
                         DGS::EntityTransfer e{};
@@ -1712,7 +2268,7 @@ int main()
 
                         // §3.6: on receiving the reassigned entity, I AM the new owner (lease).
                         entityOwnedUntil[e.uuid] = nowMs() + (uint64_t)std::atoi(
-                            std::getenv("ENTITY_LEASE_MS") ? std::getenv("ENTITY_LEASE_MS") : "3000");
+                            DGS::envOr("ENTITY_LEASE_MS", "3000"));
                         lastActiveSeen[e.uuid]   = nowMs();
                         break;
                     }
@@ -1860,7 +2416,7 @@ int main()
                         if (itEnt != entities.end())
                         {
                             entityOwnedUntil[ra.entityUuid] = nowMs() + (uint64_t)std::atoi(
-                                std::getenv("ENTITY_LEASE_MS") ? std::getenv("ENTITY_LEASE_MS") : "3000");
+                                DGS::envOr("ENTITY_LEASE_MS", "3000"));
                             std::cout << "[ZoneNode] REASSIGN: we now own " << ra.entityUuid << std::endl;
                         }
                         else
@@ -1975,7 +2531,7 @@ int main()
         // dropped so we do not project ownerless phantom entities.
         {
             uint64_t now = nowMs();
-            uint64_t ghostTTL = (uint64_t)std::atoi(std::getenv("GHOST_TTL_MS") ? std::getenv("GHOST_TTL_MS") : "3000");
+            uint64_t ghostTTL = (uint64_t)std::atoi(DGS::envOr("GHOST_TTL_MS", "3000"));
             for (auto it = ghostLastSeen.begin(); it != ghostLastSeen.end();)
             {
                 if (now - it->second > ghostTTL)
@@ -2003,7 +2559,7 @@ int main()
         {
             const uint64_t now = nowMs();
             const uint64_t persistEvery = (uint64_t)std::atoi(
-                std::getenv("ZONE_PERSIST_MS") ? std::getenv("ZONE_PERSIST_MS") : "10000");
+                DGS::envOr("ZONE_PERSIST_MS", "10000"));
 
             if (persistEvery > 0 && now - lastPersistMs >= persistEvery)
             {
@@ -2060,7 +2616,7 @@ int main()
         // do not serve them forever (a leak of `entities`/`lastPosition`/ownership in long sessions).
         {
             uint64_t now = nowMs();
-            uint64_t lease = (uint64_t)std::atoi(std::getenv("ENTITY_LEASE_MS") ? std::getenv("ENTITY_LEASE_MS") : "3000");
+            uint64_t lease = (uint64_t)std::atoi(DGS::envOr("ENTITY_LEASE_MS", "3000"));
             for (auto it = lastActiveSeen.begin(); it != lastActiveSeen.end();)
             {
                 if (now - it->second > lease)
@@ -2079,6 +2635,9 @@ int main()
                     entityOwnedUntil.erase(it->first);
                     lastPosition.erase(it->first);
                     lastSnapshot.erase(it->first);
+                    g_joints.removeAll(it->first);
+                    for (auto c = g_controllers.begin(); c != g_controllers.end();)   // a driver who left lets go
+                        if (c->second == it->first) c = g_controllers.erase(c); else ++c;
                     // remove it from `entities` if still there (owner died / left the world)
                     for (auto eit = entities.begin(); eit != entities.end();)
                         if (eit->uuid == it->first) eit = entities.erase(eit);
@@ -2089,16 +2648,18 @@ int main()
             }
         }
 
+        phase(mPhHead);
         // Local SIMULATION (§3.6, C4): the owning zone advances ITS entities with module->step at a
         // fixed tick. Only what is under our lease is simulated; the rest is broadcast as ghosts. If the
         // module crashes (crash guard) it is marked suspect and simulation stops without killing the node.
         {
             uint64_t now  = nowMs();
-            uint64_t stepMs = (uint64_t)std::atoi(std::getenv("ZONE_STEP_MS") ? std::getenv("ZONE_STEP_MS") : "100");
-            if (now - lastStepMs >= stepMs && z_mod && z_zone && !z_susStep.load())
+            uint64_t stepMs = (uint64_t)std::atoi(DGS::envOr("ZONE_STEP_MS", "100"));
+            if (now - lastStepMs >= stepMs && z_mod && z_mod->step && z_zone && !z_susStep.load())
             {
                 lastStepMs = now;
                 float dt = stepMs / 1000.0f;
+                DGS::fillWorldQuery(z_wq, z_world, "ZoneNode");   // world time + description (world_clock.h)
                 for (auto& e : entities)
                 {
                     auto ownIt = entityOwnedUntil.find(e.uuid);
@@ -2119,9 +2680,24 @@ int main()
             }
         }
 
+        phase(mPhSim);
         checkAndTransfer(tcp_zone_node, entities, entityOwnedUntil, handoffLastTry, HANDOFF_RETRY_MS,
                          xMin, xMax, yMin, yMax, zMin, zMax);
-        emitGhostDeltas(tcp_zone_node, entities, lastSnapshot, xMin, xMax, yMin, yMax, zMin, zMax, threshold);
+        // GHOSTS AT THE BROADCAST RATE, not the tick's. A neighbour's client only sees the world every
+        // ZONE_BROADCAST_MS, so ghost deltas at 60 Hz were six times the traffic anybody could use — and
+        // with narrow zones (everybody near a border) they were a large share of the tick (stress test:
+        // 13 % of ticks over budget with 100 m zones vs 4 % with 1 km ones, same players). The delta is
+        // against the last EMITTED snapshot, so nothing is lost by emitting less often.
+        {
+            static uint64_t lastGhostMs = 0;
+            static const uint64_t ghostEveryMs = (uint64_t)std::atoi(
+                DGS::envOr("ZONE_GHOST_MS", DGS::envOr("ZONE_BROADCAST_MS", "100")));
+            if (ghostEveryMs == 0 || nowMs() - lastGhostMs >= ghostEveryMs)
+            {
+                lastGhostMs = nowMs();
+                emitGhostDeltas(tcp_zone_node, entities, lastSnapshot, xMin, xMax, yMin, yMax, zMin, zMax, threshold);
+            }
+        }
 
         // ⚠️ CADA CUANTO SE SIMULA Y CADA CUANTO SE ENVIA SON DOS DECISIONES, Y ESTABAN PEGADAS.
         // La difusion vivia DENTRO del tick, asi que subir la simulacion de 10 a 60 Hz multiplico por
@@ -2134,32 +2710,90 @@ int main()
         // de producto tomada de tapadillo. Subirlo es lo UNICO que hace que un vecino se mueva fluido
         // sin suavizar en el cliente, y cuesta ancho de banda lineal: es una decision, no un defecto.
         // `ZONE_BROADCAST_MS` = 0 lo devuelve a "cada tick".
+        phase(mPhXfer);
         static uint64_t lastBroadcastMs = 0;
         const uint64_t  bcastEveryMs = (uint64_t)std::atoi(
-            std::getenv("ZONE_BROADCAST_MS") ? std::getenv("ZONE_BROADCAST_MS") : "100");
+            DGS::envOr("ZONE_BROADCAST_MS", "100"));
         const bool toca = (bcastEveryMs == 0) || (nowMs() - lastBroadcastMs >= bcastEveryMs);
-        if (toca) lastBroadcastMs = nowMs();
 
-        // Broadcast to every connected client, from ONE serialisation of the snapshot, and to each
-        // one only what is near them.
-        const BroadcastFrames snapshot = buildBroadcast(entities, ghostEntities, csX, csY, csZ);
-        for (const auto& [uuid, endpoint] : clientMap)
+        // ⚠️ THE WHOLE N×M BROADCAST WENT OUT IN ONE TICK, AND THE SNAPSHOT WAS BUILT EVERY TICK.
+        // Measured with tools/stress/stress_cluster.py: 64 players seeing each other = 4 096 `sendto`
+        // (~7 us each, ~28 ms) in the broadcast tick, so one tick in six blew the 16.7 ms budget (13 %
+        // over budget with nobody even crossing zones, 0.25 % with one player) — and every OTHER tick
+        // re-sealed every entity's frame for nothing. Now the snapshot is built and sealed ONCE per
+        // period and the recipients are SPREAD over the period's ticks: each client still gets one
+        // snapshot every `ZONE_BROADCAST_MS`, no single tick carries the N×M. One tick of slack is kept
+        // so the last slice still leaves inside the period.
+        static BroadcastFrames snapshot;
+        static int slice = 0, slices = 1;
+        static DGS::PerceptionFilter perception(perceptionConfigFromEnv());
+        static std::vector<DGS::PerceiveEntity> pAll;
+        static std::unordered_map<uint32_t, size_t> pFrameOf, pEntOf;
+        const bool perceiving = z_perc && z_zone && !z_susPerc.load();
+        if (toca)
         {
-            if (!toca) break;
-            // The recipient's own position is the centre of its interest. Until we have one — the
-            // very first tick after it appears — it is sent everything, because guessing where
-            // somebody is in order to decide what they may see is worse than a moment of extra data.
-            bool haveCentre = false;
-            float cx = 0, cy = 0, cz = 0;
-            for (const auto& f : snapshot.frames)
-                if (f.uuid == uuid) { cx = f.gx; cy = f.gy; cz = f.gz; haveCentre = true; break; }
+            lastBroadcastMs = nowMs();
+            snapshot = buildBroadcast(entities, ghostEntities, csX, csY, csZ);
+            const uint64_t tickMs = std::max<uint64_t>(1, (uint64_t)std::atoi(DGS::envOr("ZONE_TICK_US", "16666")) / 1000);
+            slices = bcastEveryMs == 0 ? 1 : (int)std::clamp<uint64_t>(bcastEveryMs / tickMs, 2, 32) - 1;
+            slice = 0;
+            if (perceiving)
+            {
+                DGS::fillWorldQuery(z_wq, z_world, "ZoneNode");
+                std::unordered_map<uint32_t, const DGS::EntityTransfer*> fullOf;
+                for (const auto& e : entities) fullOf[e.uuid] = &e;
+                pAll.clear(); pFrameOf.clear(); pEntOf.clear();
+                pAll.reserve(snapshot.frames.size());
+                for (size_t i = 0; i < snapshot.frames.size(); ++i)
+                {
+                    const auto& f = snapshot.frames[i];
+                    if (!pFrameOf.emplace(f.uuid, i).second) continue;   // a ghost shadowing a local entity
+                    DGS::PerceiveEntity pe;
+                    pe.uuid = f.uuid; pe.g[0] = f.gx; pe.g[1] = f.gy; pe.g[2] = f.gz;
+                    auto fe = fullOf.find(f.uuid);
+                    if (fe != fullOf.end()) { pe.full = fe->second; pe.type = (uint8_t)fe->second->type; }
+                    pAll.push_back(pe);
+                }
+                // `pAll` skips duplicates, so its indices are not frame indices: `pFrameOf` maps uuid →
+                // frame (for sending), `pEntOf` uuid → position in `pAll` (for the observer).
+                for (size_t i = 0; i < pAll.size(); ++i) pEntOf[pAll[i].uuid] = i;
+            }
+        }
+        mPercPairs.set((double)perception.pairCount());
 
-            broadcastToClient(udp_zone_node, endpoint.first, endpoint.second, snapshot,
-                              INTEREST_RADIUS_M, haveCentre, cx, cy, cz, uuid);
+        if (slice < slices)
+        {
+            const uint64_t pnow = nowMs();
+            size_t idx = 0;
+            for (const auto& [uuid, endpoint] : clientMap)
+            {
+                if ((int)(idx++ % (size_t)slices) != slice) continue;   // this client's slice is another tick
+                if (perceiving)
+                {
+                    // With a perception rule each player gets what their character perceives (perception.h).
+                    // No position for this player yet → nothing (in radius mode the zone sends everything
+                    // on that first tick; here that would be exactly the leak this exists to stop).
+                    auto self = pEntOf.find(uuid);
+                    if (self == pEntOf.end()) continue;
+                    broadcastPerceived(udp_zone_node, endpoint.first, endpoint.second, snapshot, pAll, pFrameOf,
+                                       self->second, INTEREST_RADIUS_M, perception, pnow);
+                    continue;
+                }
+                // The recipient's own position is the centre of its interest. Until we have one — the
+                // very first tick after it appears — it is sent everything, because guessing where
+                // somebody is in order to decide what they may see is worse than a moment of extra data.
+                bool haveCentre = false;
+                float cx = 0, cy = 0, cz = 0;
+                for (const auto& f : snapshot.frames)
+                    if (f.uuid == uuid) { cx = f.gx; cy = f.gy; cz = f.gz; haveCentre = true; break; }
+                broadcastToClient(udp_zone_node, endpoint.first, endpoint.second, snapshot,
+                                  INTEREST_RADIUS_M, haveCentre, cx, cy, cz, uuid);
+            }
         }
 
-        // ...and to the observers, from the SAME snapshot: a viewer that showed something different
-        // from what the players are being sent would be worse than no viewer at all.
+        // ...and to the observers, from the SAME snapshot (a viewer that showed something different from
+        // what the players are being sent would be worse than no viewer at all), in the first slice: at
+        // the players' rate, not every tick. The lease expiry is still checked every tick (cheap).
         {
             const uint64_t now = nowMs();
             for (auto it = observers.begin(); it != observers.end();)
@@ -2170,19 +2804,15 @@ int main()
                     it = observers.erase(it);
                     continue;
                 }
-                // ⚠️ Y AL MISMO RITMO QUE LOS JUGADORES. Esto se quedo fuera del mando de difusion, asi
-                // que un visor recibia CADA TICK mientras los clientes recibian cada 100 ms: a 60 Hz,
-                // seis veces mas datagramas de los que nadie le habia pedido. Ademas de contradecir lo
-                // que dice el parrafo de arriba, ahogaba a quien mirase — medido con el banco, que se
-                // quedaba colgado drenando un socket que se llenaba mas rapido de lo que lo vaciaba.
-                // La caducidad del lease se sigue mirando cada tick: eso es barato y es correccion.
-                if (toca)
+                if (slice == 0)
                     broadcastToClient(udp_zone_node, it->second.endpoint.first,
                                       it->second.endpoint.second, snapshot);
                 ++it;
             }
         }
+        if (slice < slices) ++slice;
 
+        phase(mPhBcast);
         DGS::ServerMetrics metrics{};
         metrics.ramUsage       = getRAM();
         metrics.node.chunkXMin = xMin; metrics.node.chunkXMax = xMax;
@@ -2226,6 +2856,18 @@ int main()
         metrics.failedTransfers = statTimeout;
         metrics.activeEntities  = (uint32_t)entities.size();
 
+        mEntities.set((double)entities.size());
+        mClients.set((double)clientMap.size());
+        mObservers.set((double)observers.size());
+        mGhosts.set((double)ghostEntities.size());
+        mRx.setTotal(g_bytesRx); mTx.setTotal(g_bytesTx);
+        mS1.setTotal(statRejected); mValSent.setTotal(statSent);
+        mValTimeout.setTotal(statTimeout); mViolations.setTotal(statViolations);
+        mValState.set(validated ? (cbState == 1 ? 2 : 1) : 0);
+        mHeadUp.set(headUp ? 1 : 0);
+        mModCrash.set((z_susStep.load() || z_susPerc.load()) ? 1 : 0);
+        mPercActive.set((z_perc && z_zone && !z_susPerc.load()) ? 1 : 0);
+
         // Validation STATUS heartbeat towards the head (P2) — every 5 s.
         if (nowMs() - lastStatusMs > 5000)
         {
@@ -2254,18 +2896,15 @@ int main()
         {
             static uint64_t lastMetricsMs = 0;
             const uint64_t everyMs = (uint64_t)std::atoi(
-                std::getenv("ZONE_METRICS_MS") ? std::getenv("ZONE_METRICS_MS") : "100");
+                DGS::envOr("ZONE_METRICS_MS", "100"));
             if (nowMs() - lastMetricsMs >= everyMs)
             {
                 lastMetricsMs = nowMs();
                 DGS::Packet p;
                 p.pack(metrics);
                 g_bytesTx += p.getSize();
-                if (!tcp_zone_node.send(tcp_zone_node.getSocketFD(), p.getRawData(), p.getSize()))
-                {
-                    std::cerr << "[ZoneNode] Connection with HeadServer lost. Reconnecting..." << std::endl;
-                    connectToHead();
-                }
+                if (headUp && !tcp_zone_node.send(tcp_zone_node.getSocketFD(), p.getRawData(), p.getSize()))
+                    headLost("Connection with HeadServer lost");
             }
         }
 
@@ -2283,10 +2922,13 @@ int main()
         // Lo que sube seis veces es el ancho de banda de difusion, no la CPU; el radio de interes es
         // lo que acota eso, no el reloj.
         {
+            phase(mPhRest);
             const int64_t spentUs = std::chrono::duration_cast<std::chrono::microseconds>(
                                         std::chrono::steady_clock::now() - tickStart).count();
             const int64_t budgetUs = (int64_t)std::atoi(
-                std::getenv("ZONE_TICK_US") ? std::getenv("ZONE_TICK_US") : "16666");
+                DGS::envOr("ZONE_TICK_US", "16666"));
+            mTick.observe((double)spentUs / 1000.0);
+            if (spentUs >= budgetUs) mOverrun.inc();
             if (spentUs < budgetUs) usleep((useconds_t)(budgetUs - spentUs));
         }
     }

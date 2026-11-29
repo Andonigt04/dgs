@@ -138,11 +138,11 @@ namespace DGS
                 activeZones.push_back(info);
 
                 // §3.9 gap 2: the BASE zone-node never goes through spawnZoneNode, so `portToName`
-                // does not know its deployment (port 42425 → "zone-node"). Register it here so lease
+                // does not know its deployment (port 24425 → "zone-node"). Register it here so lease
                 // eviction and draining can delete ITS pod too (no leaked replicas).
                 if (!portToName.count(info.port))
                 {
-                    const int basePort = (int)evalCfg("ZONE_BASE_PORT", 42425);
+                    const int basePort = (int)evalCfg("ZONE_BASE_PORT", 24425);
                     portToName[info.port] = (info.port == basePort) ? "zone-node" : "zone-node-" + std::to_string(info.port);
                 }
             }
@@ -298,8 +298,7 @@ namespace DGS
                 // Atado al mismo `ZONE_TICK_US` que usa la zona, el umbral se mueve con el reloj en
                 // vez de quedarse anclado a un periodo que ya no existe. El 70 % deja sitio para los
                 // ~30 s que tarda un split en aterrizar (cooldown + settle + arranque).
-                static const float  tickBudgetMs = (float)(std::getenv("ZONE_TICK_US")
-                                        ? std::atoi(std::getenv("ZONE_TICK_US")) : 16666) / 1000.0f;
+                static const float  tickBudgetMs = (float)std::atoi(DGS::envOr("ZONE_TICK_US", "16666")) / 1000.0f;
                 static const float  tickMsTh = evalCfg("EVAL_LOAD_TICK_MS", tickBudgetMs * 0.70f);
 
                 // A third signal, off by default: split at a flat entity count. The tick time above is
@@ -1193,7 +1192,8 @@ namespace DGS
                     const std::string file = k8sManifestPath(name);
                     std::string cmd = "kubectl delete -f " + file + " --ignore-not-found 2>/dev/null";
                     std::cout << "[Orchestrator] (terraform) " << cmd << std::endl;
-                    if (system(cmd.c_str()) == 0)
+                    const int rc = system(cmd.c_str());  // NOLINT(bugprone-command-processor,cert-env33-c): `name` is built here ("zone-node-N"), never taken from the wire
+                    if (rc == 0)
                         std::cout << "[Orchestrator] Pod eliminado via kubectl: " << name << std::endl;
                     else
                         std::cerr << "[Orchestrator] kubectl delete fallo para " << name << std::endl;
@@ -1310,9 +1310,9 @@ namespace DGS
                 const int         udpPort = nextNodePort++;
                 const std::string name    = "zone-node-" + std::to_string(currentReplicas + 1);
 
-                std::string headHost = std::getenv("HEAD_SERVER_HOST") ? std::getenv("HEAD_SERVER_HOST") : "127.0.0.1";
-                std::string headPort = std::getenv("HEAD_SERVER_PORT") ? std::getenv("HEAD_SERVER_PORT") : "42424";
-                std::string podIP    = std::getenv("MY_POD_IP")        ? std::getenv("MY_POD_IP")        : "127.0.0.1";
+                std::string headHost = DGS::envOr("HEAD_SERVER_HOST", "127.0.0.1");
+                std::string headPort = DGS::envOr("HEAD_SERVER_PORT", "24424");
+                std::string podIP    = DGS::envOr("MY_POD_IP", "127.0.0.1");
 
                 // ⚠️ CHUNK SIZE WAS NOT INHERITED. `zoneSpawnEnv` defaults it to "1.0" and nobody
                 // overrode it, so a split of a zone running 1000 m chunks produced a child running
@@ -1367,7 +1367,7 @@ namespace DGS
                 k8s.set_ca_cert_path(caPath.c_str());
                 k8s.set_default_headers({{"Authorization", "Bearer " + token}});
 
-                const std::string image    = viaKubectl ? (std::getenv("DGS_ZONE_IMAGE") ? std::getenv("DGS_ZONE_IMAGE") : "dgs-zone-node:latest")
+                const std::string image    = viaKubectl ? (DGS::envOr("DGS_ZONE_IMAGE", "dgs-zone-node:latest"))
                                                         : fetchZoneImage(k8s, ns);
                 const int         udpPort  = nextNodePort++;
                 const std::string name     = "zone-node-" + std::to_string(currentReplicas + 1);
@@ -1384,7 +1384,7 @@ namespace DGS
                 // --- Service (NodePort UDP) ---
                 std::string svc = R"({"apiVersion":"v1","kind":"Service","metadata":{"name":")" + name +
                     R"(","namespace":")" + ns + R"("},"spec":{"selector":{"app":")" + name +
-                    R"("},"ports":[{"protocol":"UDP","port":42425,"targetPort":42425,"nodePort":)" +
+                    R"("},"ports":[{"protocol":"UDP","port":24425,"targetPort":24425,"nodePort":)" +
                     std::to_string(udpPort) +
                     R"(}],"type":"NodePort"}})";
 
@@ -1395,10 +1395,10 @@ namespace DGS
                     R"("},"spec":{"replicas":1,"selector":{"matchLabels":{"app":")" + name +
                     R"("}},"template":{"metadata":{"labels":{"app":")" + name +
                     R"("}},"spec":{"containers":[{"name":"zone-node","image":")" + image +
-                    R"(","imagePullPolicy":"IfNotPresent","ports":[{"containerPort":42425,"protocol":"UDP"}],)"
+                    R"(","imagePullPolicy":"IfNotPresent","ports":[{"containerPort":24425,"protocol":"UDP"}],)"
                     R"("env":[)"
                         R"({"name":"HEAD_SERVER_HOST","value":"head-server"},)"
-                        R"({"name":"HEAD_SERVER_PORT","value":"42424"},)"
+                        R"({"name":"HEAD_SERVER_PORT","value":"24424"},)"
                         R"({"name":"MY_POD_IP","value":")" + podIP + R"("},)"
                         R"({"name":"ZONE_UDP_PORT","value":")" + std::to_string(udpPort) + R"("},)"
                         R"({"name":"CHUNK_X_MIN","value":")" + i(xMin) + R"("},)"
@@ -1426,7 +1426,8 @@ namespace DGS
                     f.close();
 
                     std::string cmd = "kubectl apply -f " + file + " 2>/dev/null";
-                    if (system(cmd.c_str()) != 0)
+                    const int rc = system(cmd.c_str());  // NOLINT(bugprone-command-processor,cert-env33-c): `name` is built here ("zone-node-N"), never taken from the wire
+                    if (rc != 0)
                     {
                         std::cerr << "[Orchestrator] kubectl apply fallo para " << name << std::endl;
                         --nextNodePort;

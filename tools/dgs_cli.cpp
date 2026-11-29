@@ -39,14 +39,14 @@ static const std::vector<std::string> NODES =
 // `cache_node` was removed its entry stayed here, so every node from the validator onwards printed the
 // PREVIOUS one's ports — the validator claimed the cache's, the social node claimed the validator's.
 // A parallel array with no link to what it describes drifts the moment either side changes. Kept as a
-// pair now, so it cannot say TCP:42430 about a node it does not name.
+// pair now, so it cannot say TCP:24430 about a node it does not name.
 struct NodePort { const char* node; const char* ports; };
 static const std::vector<NodePort> NODE_PORTS = {
-    { "head_server_node", "TCP:42424"            },
-    { "persistance_node", "TCP:42429"            },
-    { "validador_node",   "UDP:42427/TCP:42428"  },
-    { "social_node",      "TCP:42430"            },
-    { "zone_node",        "UDP:42425"            },
+    { "head_server_node", "TCP:24424"            },
+    { "persistance_node", "TCP:24429"            },
+    { "validador_node",   "UDP:24427/TCP:24428"  },
+    { "social_node",      "TCP:24430"            },
+    { "zone_node",        "UDP:24425"            },
 };
 
 static std::string portsOf(const std::string& node)
@@ -125,13 +125,13 @@ static int cmdRun(const std::vector<std::string>& args)
 
     // Shared standalone env: every node sees the others on 127.0.0.1.
     std::string headHost = envOr("HEAD_SERVER_HOST", "127.0.0.1");
-    std::string headPort = envOr("HEAD_SERVER_PORT", "42424");
+    std::string headPort = envOr("HEAD_SERVER_PORT", "24424");
     std::string persHost = envOr("PERSISTENCE_HOST", "127.0.0.1");
-    std::string persPort = envOr("PERSISTENCE_PORT", "42429");
+    std::string persPort = envOr("PERSISTENCE_PORT", "24429");
     std::string validHost = envOr("VALIDATOR_HOST", "127.0.0.1");
-    std::string validTcp = envOr("VALIDATOR_TCP_PORT", "42428");
+    std::string validTcp = envOr("VALIDATOR_TCP_PORT", "24428");
     std::string socialHost = envOr("SOCIAL_HOST", "127.0.0.1");
-    std::string socialPort = envOr("SOCIAL_TCP_PORT", "42430");
+    std::string socialPort = envOr("SOCIAL_TCP_PORT", "24430");
 
     std::cout << "[dgs] run: standalone in " << binDir << " (logs in " << logDir << ")" << std::endl;
 
@@ -243,13 +243,13 @@ static int cmdInstall(const std::vector<std::string>& args)
               << "[Service]\nType=simple\nExecStart=" << INSTALL_DIR << "/bin/" << bin << "\n"
               << "Restart=always\nRestartSec=2\n"
               << "Environment=HEAD_SERVER_HOST=127.0.0.1\n"
-              << "Environment=HEAD_SERVER_PORT=42424\n"
+              << "Environment=HEAD_SERVER_PORT=24424\n"
               << "Environment=PERSISTENCE_HOST=127.0.0.1\n"
-              << "Environment=PERSISTENCE_PORT=42429\n"
+              << "Environment=PERSISTENCE_PORT=24429\n"
               << "Environment=VALIDATOR_HOST=127.0.0.1\n"
-              << "Environment=VALIDATOR_TCP_PORT=42428\n"
+              << "Environment=VALIDATOR_TCP_PORT=24428\n"
               << "Environment=SOCIAL_HOST=127.0.0.1\n"
-              << "Environment=SOCIAL_TCP_PORT=42430\n\n"
+              << "Environment=SOCIAL_TCP_PORT=24430\n\n"
               << "[Install]\nWantedBy=multi-user.target\n";
             u.close();
         }

@@ -49,7 +49,7 @@ static void check(bool ok, const char* msg)
 // `listen()` fails with EADDRINUSE — `SO_REUSEADDR` does not help against that. Observed exactly
 // once in a full run: `net_degraded` could not bind 47502 because `reconnect_e2e` was holding it as
 // the source port of a connection to 47453. Ports in 21xxx are outside that range, so the kernel
-// never hands them out on its own. (`ping_pong` and `head_routing_e2e` still use 42424 because the
+// never hands them out on its own. (`ping_pong` and `head_routing_e2e` still use 24424 because the
 // head server hardcodes it — that one remains exposed.)
 static const int kHeadPort  = 21421;
 static const int kPersPort  = 21422;

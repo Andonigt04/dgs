@@ -59,12 +59,12 @@ MY_POD_IP=${MY_POD_IP:-$LAN_IP}
 SOCIAL_HOST=${SOCIAL_HOST:-$LAN_IP}
 export MY_POD_IP SOCIAL_HOST
 
-HEAD_PORT=42424
-ZONE_A_UDP=42425
-ZONE_B_UDP=42426
-VALID_TCP=42428
-PERS_PORT=42429
-SOCIAL_PORT=42430
+HEAD_PORT=24424
+ZONE_A_UDP=24425
+ZONE_B_UDP=24426
+VALID_TCP=24428
+PERS_PORT=24429
+SOCIAL_PORT=24430
 
 start_node() {   # start_node <name> <logfile> [ENV=...]... [-- ARG...]
     local name=$1 log=$2; shift 2
@@ -72,7 +72,7 @@ start_node() {   # start_node <name> <logfile> [ENV=...]... [-- ARG...]
         echo "  - $name: not built, skipped"
         return
     fi
-    # `fill_world` y `dgs_viewer` reciben argumentos posicionales; un "--" corta las asignaciones de
+    # `fill_world` recibe argumentos posicionales; un "--" corta las asignaciones de
     # entorno de los argumentos del binario.
     local pre=() args=() sep=0 a
     for a in "$@"; do
@@ -222,22 +222,21 @@ cluster up: zone A owns chunk x=${CHUNK_X0}, zone B owns x=$((CHUNK_X0+1))..1000
   (chunk = ${CHUNK_M} m · y and z: -1000000..1000000)
   a client anywhere at x>=${CHUNK_X0} is served; DEMO_CHUNK_X only moves the crowd and the A/B border
   interest radius ${RADIUS} m · entity lease ${LEASE} ms · observer token "$TOKEN"
-  en el menu del juego: api ${LAN_IP}:8080 y head ${LAN_IP}:42424   <- funciona tambien por la LAN
+  en el menu del juego: api ${LAN_IP}:8080 y head ${LAN_IP}:24424   <- funciona tambien por la LAN
 
 next:
   # the crowd (32 players) was already started by \`demo_cluster.sh start\` — if you don't see its
   # "placed by the head" line, look at $LOG/fillworld.log. 2 of the 32 cross the A/B border every ~17 s.
 
-  # a game client can now log in to the print above (${LAN_IP}:8080 / ${LAN_IP}:42424 — no hace falta
+  # a game client can now log in to the print above (${LAN_IP}:8080 / ${LAN_IP}:24424 — no hace falta
   # que sea el loopback: apuntar a la IP LAN funciona igual). ⚠️ the game plane is ENCRYPTED and the
   # client needs no key: the login hands it both.
 
-  # the viewer, in a corner of the screen
-  # ⚠️ DGS_UDP_KEY IS NOT OPTIONAL HERE, and this line used to be printed without it. The game plane
-  #    is sealed and the zones here hold the GROUP key, so a viewer without it sent an UNSIGNED hello
-  #    (dropped by the zone) and parsed the zone's SEALED broadcast as garbage: "observing 2" with an
-  #    empty screen, no representation. With the group key it subscribes and the feed opens.
-  DGS_UDP_KEY=${DGS_UDP_KEY:-demo-group} DGS_OBSERVE_TOKEN=$TOKEN DGS_CHUNK_SIZE=${CHUNK_M}.0 $BIN/dgs_viewer 127.0.0.1 $HEAD_PORT
+  # the picture, in a corner of the screen: the ENGINE's debug client (any Haruka game built with
+  # -DHARUKA_NETWORK=ON; dgs_viewer is gone)
+  # ⚠️ DGS_UDP_KEY IS NOT OPTIONAL HERE: the zones hold the GROUP key, and an observer without it sends
+  #    an UNSIGNED hello (dropped) and parses the SEALED broadcast as garbage — an empty picture.
+  DGS_UDP_KEY=${DGS_UDP_KEY:-demo-group} DGS_OBSERVE_TOKEN=$TOKEN DGS_CHUNK_SIZE=${CHUNK_M}.0 <game> --debug-client 127.0.0.1:${PLAYER_PORT:-24434}
 
   # watch a handoff happen
   tail -f $LOG/zoneA.log | grep --line-buffered -E "out of bounds|handoff ACKED"

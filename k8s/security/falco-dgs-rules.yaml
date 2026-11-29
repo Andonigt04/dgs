@@ -1,0 +1,111 @@
+# Falco runtime rules for the DGS cluster (loaded ON TOP of Falco's default ruleset, whose macros —
+# spawned_process, container, open_write, open_read, outbound, shell_binaries — they use).
+#
+# What makes these cheap to get right: every node image runs exactly ONE binary (docker/Dockerfile.*,
+# `CMD ["<node>"]`), as uid 10001, on a read-only root, with the cluster's flows written down in
+# k8s/network/policies.yaml. So "anything else" is the signal: a shell, a second process, a write where
+# nothing is writable, a .so from a writable path, a connection to the internet.
+#
+# Install: helm, see k8s/security/falco-values.yaml (--set-file customRules).
+# Validate offline: tools/ci/falco_check.sh (CI runs it).
+
+# proc.name is the kernel's comm, truncated to 15 characters: `head_server_node` → `head_server_nod`.
+- list: dgs_node_binaries
+  items: [head_server_nod, zone_node, validador_node, persistance_nod, social_node, world_node]
+
+# Private ranges only: no node has a reason to reach a public address (DNS goes to kube-dns, inside).
+- list: dgs_allowed_nets
+  items: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"]
+
+- macro: dgs_ns
+  condition: (container and k8s.ns.name = "dgs")
+
+# MongoDB runs its own image and processes; the node rules do not apply to it.
+- macro: dgs_node_container
+  condition: (dgs_ns and not container.image.repository contains "mongo")
+
+- rule: DGS shell in a node container
+  desc: >
+    A node image runs one binary and never a shell. A shell is somebody exec'ing in (kubectl exec) or
+    remote code execution through a bug in a node.
+  condition: spawned_process and dgs_node_container and proc.name in (shell_binaries)
+  output: >
+    Shell in DGS node container (user=%user.name uid=%user.uid cmd=%proc.cmdline parent=%proc.pname
+    pod=%k8s.pod.name image=%container.image.repository)
+  priority: CRITICAL
+  tags: [dgs, mitre_execution, T1059]
+
+- rule: DGS unexpected process in a node container
+  desc: Any process that is not the node binary (and not a shell, which the rule above reports).
+  condition: >
+    spawned_process and dgs_node_container
+    and not proc.name in (dgs_node_binaries) and not proc.name in (shell_binaries)
+  output: >
+    Unexpected process in DGS node container (proc=%proc.name cmd=%proc.cmdline parent=%proc.pname
+    pod=%k8s.pod.name image=%container.image.repository)
+  priority: WARNING
+  tags: [dgs, mitre_execution]
+
+- rule: DGS node binaries or config written
+  desc: >
+    The root filesystem is read-only, so this only fires if that hardening was lost (a manifest edited,
+    a privileged debug pod) — which is exactly when someone would replace a binary.
+  condition: >
+    open_write and dgs_node_container
+    and (fd.name startswith /usr/local/bin/ or fd.name startswith /usr/local/lib/ or fd.name startswith /etc/dgs/)
+  output: >
+    Write to DGS binaries/config (file=%fd.name proc=%proc.name pod=%k8s.pod.name)
+  priority: CRITICAL
+  tags: [dgs, mitre_persistence]
+
+- rule: DGS shared library loaded from a writable path
+  desc: >
+    Nodes dlopen the game's rules module (GAME_MODULE_SO). With a read-only root the only writable
+    places are /tmp, /dev/shm and the work dir; a .so opened from there is code somebody could have
+    dropped — loading a planted module is code execution inside the anti-cheat.
+  condition: >
+    open_read and dgs_node_container and fd.name endswith ".so"
+    and (fd.name startswith /tmp/ or fd.name startswith /dev/shm/ or fd.name startswith /var/lib/dgs/)
+  output: >
+    DGS node opened a shared library from a writable path (file=%fd.name proc=%proc.name pod=%k8s.pod.name)
+  priority: CRITICAL
+  tags: [dgs, mitre_execution]
+
+- rule: DGS outbound connection outside the cluster
+  desc: >
+    No DGS process talks to the internet (k8s/network/policies.yaml). A connection to a public address
+    is exfiltration, a C2 callback — or a NetworkPolicy that the CNI is not enforcing.
+  condition: outbound and dgs_ns and not fd.snet in (dgs_allowed_nets)
+  output: >
+    DGS pod connected outside the cluster (dest=%fd.sip:%fd.sport proc=%proc.name pod=%k8s.pod.name
+    image=%container.image.repository)
+  priority: CRITICAL
+  tags: [dgs, mitre_exfiltration, mitre_command_and_control]
+
+- rule: DGS service account token read
+  desc: >
+    Only the head server mounts a service account token (it scales zones). Reading one anywhere else
+    means a token was mounted that should not have been, and something went looking for it.
+  condition: >
+    open_read and dgs_node_container
+    and fd.name startswith /var/run/secrets/kubernetes.io/serviceaccount
+    and not proc.name = head_server_nod
+  output: >
+    Service account token read in DGS pod (file=%fd.name proc=%proc.name pod=%k8s.pod.name)
+  priority: WARNING
+  tags: [dgs, mitre_credential_access]
+
+- rule: DGS ptrace
+  desc: Nothing in a DGS pod debugs another process; ptrace is memory reading/injection.
+  condition: evt.type = ptrace and evt.dir = > and dgs_ns
+  output: ptrace in DGS pod (proc=%proc.name cmd=%proc.cmdline pod=%k8s.pod.name)
+  priority: CRITICAL
+  tags: [dgs, mitre_privilege_escalation]
+
+- rule: DGS shell in a monitoring container
+  desc: Prometheus and Grafana do not need a shell either.
+  condition: spawned_process and container and k8s.ns.name = "dgs-monitoring" and proc.name in (shell_binaries)
+  output: >
+    Shell in dgs-monitoring container (cmd=%proc.cmdline pod=%k8s.pod.name image=%container.image.repository)
+  priority: WARNING
+  tags: [dgs, mitre_execution]

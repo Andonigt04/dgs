@@ -210,7 +210,7 @@ static void roundTripZoneList()
         a.zones[i].chunkYMin = i * 2; a.zones[i].chunkYMax = i * 2 + 1;
         a.zones[i].chunkZMin = 0; a.zones[i].chunkZMax = 3;
         std::strncpy(a.zones[i].addr, i ? "10.0.0.2" : "10.0.0.1", sizeof(a.zones[i].addr) - 1);
-        a.zones[i].port = 42425 + i;
+        a.zones[i].port = 24425 + i;
     }
     DGS::Packet p; p.pack(a);
     CHECK(p.getType() == DGS::PKT_ZONE_LIST, "ZoneListResponse: first byte");

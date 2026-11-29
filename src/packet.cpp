@@ -293,17 +293,24 @@ namespace DGS
     {
         clear();
 
+        if (data.count > MAX_ZONES) throw std::runtime_error("ZoneListResponse count out of range");
         write<PacketType>(PKT_ZONE_LIST);
         write(data.count);
         for (int i = 0; i < data.count; i++)
             write(data.zones[i]);
-    } 
+    }
 
     ZoneListResponse Packet::unpackZoneListResponse()
     {
         readPos = 1;
         ZoneListResponse data{};
         data.count = read<uint8_t>();
+        // ⚠️ `count` COMES OFF THE WIRE (0..255) AND `zones` HOLDS MAX_ZONES (16). It was trusted as
+        // is: `count = 0x85` wrote 117 `ZoneInfoPublic` past a stack `ZoneListResponse` — the same
+        // class of bug as `EntityTransfer.dataSize` above. Found by `tests/fuzz/fuzz_packet.cpp` in
+        // under a second ("stack-buffer-overflow ... WRITE of size 44", packet.cpp:308). Reachable
+        // from whoever answers an observer's PKT_ZONE_LIST (DGS::Observer): a rogue head or anyone on the path.
+        if (data.count > MAX_ZONES) throw std::runtime_error("ZoneListResponse count out of range");
         for (int i = 0; i < data.count; i++)
             data.zones[i] = read<ZoneInfoPublic>();
 
@@ -411,8 +418,17 @@ namespace DGS
         write<uint32_t>(data.ownerZone);
         write<uint8_t>(data.moduleId);
         write<uint8_t>(data.kind);
-        // opaque payload (kind=0 MOVEMENT): state predicted by the zone + the client's claim
-        writeRaw(reinterpret_cast<const uint8_t*>(&data.entity), sizeof(DGS::EntityTransfer));
+        // opaque payload (kind=0 MOVEMENT): state predicted by the zone + the client's claim.
+        // ⚠️ IT WENT AS THE RAW STRUCT: sizeof(EntityTransfer) ≈ 4.2 KB per request, 4 KB of it the
+        // payload buffer, ~33 requests/s per player. At 64 players that is ~9 MB/s per zone to the
+        // validator and the zone's `send` blocked — the UDP phase of the tick went to p99 33 ms (measured
+        // by tools/stress/stress_cluster.py with the per-phase histograms). Now the entity is packed the
+        // way it is everywhere else on the wire, honouring `dataSize` (and a move request carries none).
+        {
+            Packet e; e.pack(data.entity);
+            write<uint16_t>((uint16_t)e.getSize());
+            writeRaw(e.getRawData(), e.getSize());
+        }
         write<float>(data.lastGX);
         write<float>(data.lastGY);
         write<float>(data.lastGZ);
@@ -429,7 +445,13 @@ namespace DGS
         data.ownerZone = read<uint32_t>();
         data.moduleId = read<uint8_t>();
         data.kind = read<uint8_t>();
-        readRaw(reinterpret_cast<uint8_t*>(&data.entity), sizeof(DGS::EntityTransfer));
+        {
+            const uint16_t len = read<uint16_t>();
+            std::vector<uint8_t> raw(len);
+            if (len) readRaw(raw.data(), len);
+            Packet e; e.setBuffer(raw.data(), raw.size());
+            if (!e.tryUnpackEntityTransfer(data.entity)) throw std::runtime_error("ValidateRequest: bad entity");
+        }
         data.lastGX = read<float>();
         data.lastGY = read<float>();
         data.lastGZ = read<float>();

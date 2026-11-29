@@ -28,6 +28,7 @@
 //   DGS_UDP_MASTER  (unset)      when set, each login gets a real per-session UDP key
 //   DGS_UDP_KEY     (unset)      when set, the login also hands out the group key (to READ the world)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
+#include "include/dgs/types.h"   // DGS::envOr
 #include <httplib.h>
 #include <openssl/hmac.h>
 #include <openssl/sha.h>
@@ -117,7 +118,7 @@ static std::string emailFrom(const std::string& body)
 int main(int argc, char** argv)
 {
     const int port = (argc > 1) ? std::atoi(argv[1]) : 8080;
-    const char* host = std::getenv("FAKE_API_HOST") ? std::getenv("FAKE_API_HOST") : "127.0.0.1";
+    const char* host = DGS::envOr("FAKE_API_HOST", "127.0.0.1");
 
     std::atomic<uint32_t> nextSession{1};
 
@@ -133,8 +134,9 @@ int main(int argc, char** argv)
         body += ",\"session\":" + std::to_string(session);
         // Where the chat service is. A client should not have to be told this by its environment: the
         // login is the one place that knows which cluster it just let you into.
-        body += ",\"socialHost\":\"" + std::string(std::getenv("SOCIAL_HOST") ? std::getenv("SOCIAL_HOST") : "127.0.0.1") + "\"";
-        body += ",\"socialPort\":" + std::string(std::getenv("SOCIAL_TCP_PORT") ? std::getenv("SOCIAL_TCP_PORT") : "42430");
+        body += ",\"socialHost\":\"" + std::string(DGS::envOr("SOCIAL_HOST", "127.0.0.1")) + "\"";
+        // The social node's PLAYER port (chat only, server-authenticated TLS), not the node port.
+        body += ",\"socialPort\":" + std::string(DGS::envOr("SOCIAL_PLAYER_PORT", "24440"));
         // ⚠️ THE WORLD CLOCK, handed out with the keys and for the same reason: it is a cluster-wide
         // constant a client cannot invent for itself. Without it the engine starts its simulation
         // clock at zero and accumulates frame deltas, so two players who launched five minutes apart

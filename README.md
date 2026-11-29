@@ -9,13 +9,14 @@ simulates it, and the rest of the world sees it as a *ghost*.
 
 ## Why this exists
 
-DGS is written to be watched while it works. The point is a pair of eyes on the world: `dgs_viewer`
-connects to the head, draws every zone as a box, and fills it with the entities that are actually
-moving — real ones solid, ghosts as wireframes, anything a zone does not cover in red. You do not
+DGS is written to be watched while it works. The point is a pair of eyes on the world: the engine's
+**debug client** (`<game> --debug-client`, in haruka-cpp) connects to the head, draws every zone as a
+box, and fills it with the entities that are actually moving — real ones as points, ghosts as hollow
+boxes, anything a zone does not cover in red. You do not
 reason about splits, handoffs and traffic; you see them, and the features that stayed are the ones that
 showed in that window.
 
-That watchability is the demo: `tools/demo_cluster.sh` up, `dgs_viewer` on a corner screen, and the
+That watchability is the demo: `tools/demo_cluster.sh` up, the debug client on a corner screen, and the
 system introduces itself. What it cannot say yet is in parentheses all over this
 file (and consolidated in **What is missing**): it has never run on more than one machine (every number
 here is loopback), the login is a stub that accepts every password (and must never ship), the observer
@@ -73,12 +74,18 @@ node (the one holding the *lease*), and its neighbours project it as a ghost in 
 
 | Node | Protocol | Port | Role |
 |------|----------|------|------|
-| `head_server_node` | TCP | 42424 | Orchestration, zone routing, k8s scaling |
-| `zone_node` | TCP + UDP | 42420 | Entity simulation (lease), metrics, ghosts |
-| `validador_node` | UDP + TCP | 42427 / 42428 | Position validation (arbiter), forwarding to persistence |
-| `persistance_node` | TCP | 42429 | MongoDB entity state (upsert + read-back), asynchronous CSV log |
-| `social_node` | TCP | — | Non-spatial plane: guilds, friends, bans |
+| `head_server_node` | TCP | 24424 · players 24434 | Orchestration, zone routing, k8s scaling |
+| `zone_node` | TCP + UDP | 24425 (UDP) | Entity simulation (lease), metrics, ghosts |
+| `validador_node` | UDP + TCP | 24427 / 24428 | Position validation (arbiter), forwarding to persistence |
+| `persistance_node` | TCP | 24429 | MongoDB entity state (upsert + read-back), asynchronous CSV log |
+| `social_node` | TCP | 24430 · players 24440 | Non-spatial plane: guilds, friends, bans, chat |
+| `world_node` | TCP | 24431 · players 24441 | The world clock: one time for every zone and client (next: the slow world state — weather, sea state, terrain edit log) |
 | `client_node` | HTTP + TCP + UDP | — | Login API → zone discovery → game |
+
+"players" = the node's PLAYER port (`include/dgs/player_listener.h`): what game clients connect to —
+server-authenticated TLS, a fixed packet list. The other ports are node-only. (Every port moved from
+424xx to 244xx: 424xx is inside Linux's ephemeral range, 32768-60999, and on a dev machine an outgoing
+connection can be holding one — a head failed to start that way.)
 
 ---
 
@@ -150,8 +157,6 @@ dgs/
 │   ├── load_zone.cpp      # How many players one zone holds, and what gives way first
 │   └── demo_player.cpp    # A crowd walking around, so the viewer has something to show
 ├── views/
-│   ├── dgs_viewer.cpp     # Cluster viewer: zones + entities moving
-│   └── viewer_state.h     # What it knows, with no raylib attached (so it can be tested)
 ├── terraform/
 │   ├── main.tf
 │   └── modules/{network,k8s,mongodb,zone_node,validador,social}/
@@ -257,7 +262,7 @@ and sets the three variables that decide whether anything is visible:
 ./tools/demo_cluster.sh stop
 ```
 
-It prints what to run next: `fill_world` for the crowd, `dgs_viewer` for the panel, and a `tail` that
+It prints what to run next: `fill_world` for the crowd, the engine's `--debug-client` for the panel, and a `tail` that
 shows a handoff as it happens. The three variables are `INTEREST_RADIUS_M` (**0 by default = everybody
 hears everybody**), `ENTITY_LEASE_MS` (3 s, which purges props) and `DGS_OBSERVE_TOKEN` (unset = the
 zone refuses every observer). Zone A owns exactly one chunk so the first border a crosser reaches is a
@@ -1269,14 +1274,20 @@ bad measurement is worth more as a correction than as a deletion.
 
 ## Watching it run
 
-`dgs_viewer` connects to the head, draws the zone boxes, and shows the entities moving inside them —
-real ones solid, ghosts (a neighbour's projection of something it does not own) as wireframes, and
-anything sitting in a chunk no zone covers in red.
+The picture is drawn by the ENGINE, not by this repo: any Haruka game started with
+`--debug-client [host[:port]]` skips the game and the scene and shows the cluster instead — zone boxes,
+entities as points (coloured by the zone that owns them), ghosts (a neighbour's projection of something
+it does not own) as hollow boxes, and anything sitting in a chunk no zone covers in red. No planet, no
+sky, no water: lines only, so it starts at once and shows only what the feed says. (It replaces
+`dgs_viewer`, a raylib window that used to live here.) What it knows comes from `DGS::Observer`
+(`include/dgs/observer.h`), which IS here and is tested headless: `tests/observer_e2e.cpp` runs the
+class, threads and all, against a real `zone_node` (and caught an old bug: the zone answers from an
+IPv4-mapped address, so ACKs never matched their zone and the RTT never showed).
 
 It watches through a **read-only subscription**: `PKT_OBSERVE` over UDP, which adds it to a zone's own
 observer registry. It is not a client — an observer never gets a uuid, never takes a lease and never
 becomes an entity — and the subscription is a lease, so a closed window stops costing the zone
-bandwidth. `tests/viewer_e2e.cpp` drives all of that headless against a real `zone_node`.
+bandwidth. `tests/viewer_e2e.cpp` and `tests/observer_e2e.cpp` drive all of that headless against a real `zone_node`.
 
 **It is authenticated, and it has to be.** This feed is every entity's position ten times a second,
 which is exactly what a wallhack wants, and it started life as one unauthenticated byte: anyone who
@@ -1291,46 +1302,45 @@ the port"*, not *"anyone who can read the wire"* — on an untrusted path it is 
 The answer to that is DTLS or a private network for the observer plane, and it is not done. Nothing
 between the nodes themselves is authenticated or encrypted either (see **What is missing**).
 
-Both numbers on the status bar are live, and they mean different things:
+Both numbers on the debug client's panel are live, and they mean different things:
 
-- **RTT** — the round trip of the viewer's own observer HELLO (`PKT_OBSERVE` → `PKT_OBSERVE_ACK`, one
+- **RTT** — the round trip of the observer's own HELLO (`PKT_OBSERVE` → `PKT_OBSERVE_ACK`, one
   probe per zone every ~2 s). It crosses the zone's socket under the crowd's real traffic, so it rises
-  when a zone saturates — but it is the viewer's probe, not a player's link (the cluster publishes no
+  when a zone saturates — but it is the observer's probe, not a player's link (the cluster publishes no
   per-player latency; a real client measures its own via `Application::networkLinkStats`).
 - **FEED** — the real traffic: every entity datagram the zones broadcast is counted per zone in a ~1 s
-  window (dat/s and kB/s). That is what the clients generate; it lights up the owning zone's box in the
-  world (full brightness at 300 dat/s — arbitrary, recalibrate it against the real tick if the bars
-  never move) and the zone's label shows its own dat/s under the live count.
+  window (dat/s and kB/s). That is what the clients generate; each zone's line in the panel shows its own
+  dat/s next to its live entity count.
 
 Parentheticals, because the picture is not the whole story: the crowd that produces that FEED is
 `fill_world`, which does **not** log in (it talks directly with the group key), so the numbers are real
-traffic of the same shape without the auth path; the feed is sealed, so a viewer needs `DGS_UDP_KEY`
-matching the zones' or it decodes garbage and the FEED line stays grey (a rejected observer is exactly
-that: `DGS_OBSERVE_TOKEN` wrong or unset leaves the line yellow); the demo runs `INTEREST_RADIUS_M=0`
+traffic of the same shape without the auth path; the feed is sealed, so the observer needs `DGS_UDP_KEY`
+matching the zones' or it decodes garbage (a rejected observer shows as "RECHAZA" on the zone's line:
+`DGS_OBSERVE_TOKEN` wrong or unset); the demo runs `INTEREST_RADIUS_M=0`
 (everyone hears everyone — what makes the numbers interesting and the zone loop cost ~28 ms at 64
 players); and the RTT probe ticks on the observer's 2 s lease cadence, so it is a floor for the demo,
 not a throughput benchmark.
 
 ```bash
-export DGS_OBSERVE_TOKEN=$(head -c 24 /dev/urandom | base64)   # same value for zones and viewer
-export DGS_UDP_KEY=demo-group                                  # same value for zones, crowd and viewer
+export DGS_OBSERVE_TOKEN=$(head -c 24 /dev/urandom | base64)   # same value for zones and debug client
+export DGS_UDP_KEY=demo-group                                  # same value for zones, crowd and debug client
 
 # a world with something in it
 ./build/head_server_node &
 CHUNK_X_MIN=0 CHUNK_X_MAX=100 CHUNK_Y_MIN=0 CHUNK_Y_MAX=100 CHUNK_Z_MIN=0 CHUNK_Z_MAX=100 \
-CHUNK_SIZE_X=1000 CHUNK_SIZE_Y=1000 CHUNK_SIZE_Z=1000 ZONE_UDP_PORT=42420 \
+CHUNK_SIZE_X=1000 CHUNK_SIZE_Y=1000 CHUNK_SIZE_Z=1000 ZONE_UDP_PORT=24420 \
 HEAD_SERVER_HOST=127.0.0.1 GAME_MODULE_SO=./build/stub_rules.so ./build/zone_node &
 
-./build/demo_player 127.0.0.1 42420 8 &   # eight entities walking in circles
-./build/dgs_viewer                        # 0 all views · 1-6 one view · G ghosts · TAB list
-                                           # status bar: RTT (observer probe) · FEED (real traffic dat/s)
+./build/demo_player 127.0.0.1 24420 8 &   # eight entities walking in circles
+DGS_CHUNK_SIZE=1000 ../Survival/build/Survival --debug-client 127.0.0.1:24434
+                                           # WASD/QE fly · right mouse look · F frame all · G ghosts
 ```
 
-`dgs_viewer` needs raylib; without it every other target still builds. `DGS_CHUNK_SIZE` (default 1000)
+The debug client needs a game built with `-DHARUKA_NETWORK=ON`. `DGS_CHUNK_SIZE` (default 1000)
 has to match the zone's `CHUNK_SIZE_*`, because chunk size is not on the wire — the head only hands it
-to the nodes in their initial `Command`. `DGS_UDP_KEY` is not optional on the viewer: the feed plane is
-sealed with the group key, and a viewer without it receives an unsigned HELLO the zone drops and parses
-the sealed broadcast as garbage — "observing N" with an empty screen, no reprimand.
+to the nodes in their initial `Command`. `DGS_UDP_KEY` is not optional on the observer: the feed plane is
+sealed with the group key, and an observer without it sends an unsigned HELLO the zone drops and parses
+the sealed broadcast as garbage — an empty picture, no reprimand.
 
 ---
 
@@ -1400,11 +1410,11 @@ distance, which `net_degraded` verifies with a flood of 20 jumps of 100 m at 1 m
 | Variable | Default | Used by |
 |----------|---------|---------|
 | `HEAD_SERVER_HOST` | `head-server` | zone_node, validator |
-| `HEAD_SERVER_PORT` | `42424` | zone_node, validator |
+| `HEAD_SERVER_PORT` | `24424` | zone_node, validator |
 | `PERSISTENCE_HOST` | `persistence` | validator |
-| `PERSISTENCE_PORT` | `42429` | validator |
-| `VALIDADOR_UDP_PORT` | `42427` | validator |
-| `VALIDADOR_TCP_PORT` | `42428` | validator |
+| `PERSISTENCE_PORT` | `24429` | validator |
+| `VALIDADOR_UDP_PORT` | `24427` | validator |
+| `VALIDADOR_TCP_PORT` | `24428` | validator |
 | `VALIDADOR_MIN_DT_MS` | `5` | validator (minimum-dt discard, anti-reordering) |
 | `MONGO_URI` | `mongodb://mongodb:27017` | persistence |
 | `MONGO_DB` | `dgs_persistance` | persistence (so a test does not touch live data) |
@@ -1421,8 +1431,12 @@ distance, which `net_degraded` verifies with a flood of 20 jumps of 100 m at 1 m
 | `SOCIAL_RESTORE_MS` | `2000` | social_node (deadline for the restore answer) |
 | `DGS_CLUSTER_SECRET` | _(unset = ports open)_ | every node (shared secret for node authentication) |
 | `DGS_TLS_CERT` / `DGS_TLS_KEY` / `DGS_TLS_CA` | _(unset = plain TCP)_ | every node (mutual TLS; all three or none) |
+| `PLAYER_PORT` / `SOCIAL_PLAYER_PORT` / `WORLD_PLAYER_PORT` | 24434 / 24440 / 24441 (0 = off) | head / social_node / world_node: the **player port** (`include/dgs/player_listener.h`) — server-authenticated TLS, handshakes off the event loop, and a fixed packet list (head: zone query + zone list; social: chat; world: time request). Node packets there are ignored even with the cluster secret. Game clients connect HERE; the node ports are DGS-only |
+| `DGS_PLAYER_TLS_CERT` / `DGS_PLAYER_TLS_KEY` | _(unset = the node's `DGS_TLS_CERT/KEY`)_ | the certificate a player port presents — one for the PUBLIC name players dial (clients check the name) |
+| `DGS_PLAYER_TLS_CA` | _(unset = `DGS_TLS_CA`)_ | game client: the CA it verifies the nodes' player ports against (it presents no certificate) |
+| `PLAYER_HANDSHAKE_MS` / `PLAYER_HANDSHAKES` | 2000 / 64 | player port: deadline per TLS handshake, and how many may run at once (beyond that a new connection is closed) |
 | `DGS_TLS_HANDSHAKE_MS` | `5000` | every node (deadline for a TLS handshake, both directions) |
-| `DGS_UDP_KEY` | _(unset = plain UDP)_ | zone, clients, viewer (group key: the broadcast) |
+| `DGS_UDP_KEY` | _(unset = plain UDP)_ | zone, clients, debug client (group key: the broadcast) |
 | `DGS_UDP_MASTER` | _(unset)_ | servers only (derives per-session uplink keys) |
 | `DGS_UDP_SESSION` / `DGS_UDP_SESSION_KEY` | _(unset = group key)_ | a client's own session id and its 64-hex key |
 | `ZONE_ANNOUNCE_MS` | `300` | client (how long a crossing player keeps reporting to the zone it leaves) |
@@ -1438,9 +1452,56 @@ distance, which `net_degraded` verifies with a flood of 20 jumps of 100 m at 1 m
 | `VALIDATOR_CONNECT_MS` | `500` | zone_node (connect deadline, keeps the tick from freezing) |
 | `ZONE_TICK_US` | `100000` | zone_node (tick period; the loop is fixed-period, not fixed-pause) |
 | `ZONE_UDP_DRAIN_MAX` | `256` | zone_node (datagrams drained per tick, so a flood cannot starve it) |
-| `DGS_OBSERVE_TOKEN` | _(unset → observers refused)_ | zone_node, dgs_viewer |
+| `DGS_OBSERVE_TOKEN` | _(unset → observers refused)_ | zone_node, engine `--debug-client` |
 | `OBSERVER_LEASE_MS` | `5000` | zone_node (an observer must re-subscribe to keep being fed) |
 | `OBSERVER_MAX` | `8` | zone_node (cap on authenticated observers) |
+
+---
+
+## Attacking it on purpose
+
+Everything below runs on every push to every branch (`.github/workflows/ci.yml`, `security.yml`);
+the tools are pinned by version and sha256 in `tools/ci/install_tools.sh` rather than pulled through
+GitHub Actions tags, because a tag can be moved and a hash in this repository cannot.
+
+| what | how | gate |
+|---|---|---|
+| the suite, plain / with mutual TLS / under ASan+UBSan / under TSan | `ci.yml` | every test; ASan fails on a report from ANY process (`log_path`), nodes included |
+| the decoders, the framer, node auth | libFuzzer + ASan/UBSan (`tests/fuzz/`, `-DDGS_FUZZ=ON`) | 60 s per target per push, 200 s on a PR, 20 min weekly |
+| the live nodes over their real ports | Boofuzz (`tools/fuzz/boofuzz_nodes.py`) against an ASan cluster | every node alive and the head still ANSWERING after every case |
+| the TLS of a real node | `testssl.sh` (`tools/ci/testssl_node.sh`) | no HIGH/CRITICAL |
+| links failing under a running zone | toxiproxy (`tools/chaos/toxiproxy_chaos.py`) | the zone keeps broadcasting through latency, a stalled validator and a dead head, and reconnects |
+| static analysis | clang-tidy (`.clang-tidy`: analyzer + bugprone + cert, every enabled check an error) | zero findings |
+| secrets | gitleaks over the whole history, and on staged changes (`.pre-commit-config.yaml`) | zero |
+| Dockerfiles, k8s, Terraform | Trivy config/fs/image, Kubescape, Kyverno policies offline | no HIGH/CRITICAL; NSA/MITRE ≥ 80 %; every manifest admitted |
+
+What they found, in the order they found it — each one is now a test:
+
+- **`ZoneListResponse.count` came off the wire and was trusted** (libFuzzer, under a second): 0..255
+  entries written into a 16-entry stack array. The head's side had the same bug from the other end —
+  the 17th registered zone overflowed it — plus a `std::cout << uint8_t*` that read past the buffer
+  looking for a NUL.
+- **Five bytes killed the head** (Boofuzz, case 2): a frame holding only the byte `PKT_ZONE_QUERY`.
+  The decoder threw — correctly — and nothing between it and the epoll loop caught it. Zone queries are
+  open to players, so node authentication does not stand in front of it. The validator and the social
+  node died the same way (`tests/malformed_e2e.cpp`, which sends every type truncated to every port).
+- **Five bytes FROZE the head** (Boofuzz, case 703): a length prefix promising 2 bytes, one byte, and
+  the connection held open. Every node read whole frames with a blocking `receive` inside its only
+  loop; the head answered nobody for as long as that peer stayed connected. Every node now reads
+  non-blocking into a per-connection `PacketFramer` (`include/dgs/event_loop.h`).
+- **A head outage stopped the zone's broadcast.** The zone reconnected to the head with an unbounded
+  `connect` + `sleep(3)` loop inside its tick. Invisible while a hung head's port completed TCP from the
+  kernel backlog; TLS made it visible (`handoff_e2e` C saw 0 entities broadcast). Now a bounded attempt
+  per retry period, with backoff, and the tick goes on.
+- **TLS checked the CA, not the name.** Any certificate our CA signed was accepted as any node. The
+  connector now requires the certificate to name the host it dialled (`tls_test` H, with its
+  counter-proof). TLS 1.3 only; the context reloads rotated certificate files (`tls_test` I), which is
+  what lets cert-manager issue 24 h certificates (`k8s/tls/`).
+- **Four of the "undiagnosed" TLS failures were the harnesses**, not the nodes: fake servers that
+  served one connection at a time (invisible over TCP, fatal once a handshake needs the listener inside
+  `accept`), and a spare `TCPSocket` writing plaintext into another socket's TLS stream.
+- **The validator's image could not start** (no `libssl3`); every container ran as root; the security
+  group put the validator, persistence and the social node on the internet.
 
 ---
 
@@ -1448,9 +1509,6 @@ distance, which `net_degraded` verifies with a flood of 20 jumps of 100 m at 1 m
 
 Written down because a list of what is not there is worth more than a list of what is:
 
-- **One certificate for the whole cluster, in the test tooling.** `tools/tls/make_certs.sh` issues a
-  single shared certificate so mutual TLS can be exercised end to end. A real deployment issues one per
-  node from a CA it controls, and rotates them; none of that is here.
 - **There is no REAL login API.** `Client::connect` does a `POST /api/auth/login` and refuses to go
   further on anything but a 200 — before it asks the head for a zone. Grep the repository: that path
   appears in the client, in the tests that fake it in-process, and in `tools/fake_login_api`, which is a
@@ -1482,26 +1540,30 @@ Written down because a list of what is not there is worth more than a list of wh
   Under the full test suite: 8 of 20. Nothing in the system compensates for it, and a player on a
   jittery connection is punished for their link rather than for their speed. Flooring `dt` at the tick
   interval, or trusting a client timestamp bounded by the server's, would both work; neither is done.
-- **Nine tests do not pass with TLS switched on**, and until now nobody had ever asked. Running the
-  whole suite with `DGS_TLS_*` set is a different run from the one CI does, and the first time it was
-  tried it came back **13 red**; the fixes below took it to 9, and the run got twice as fast (288 s →
-  129 s) because most of what was left was something waiting. What remains, classified rather than
-  guessed:
-  - three (`persistence_e2e`, `restore_e2e`, `social_persist_e2e`) probe **MongoDB** with a
-    `TCPSocket`, and TLS here is a **per-process** switch: a socket aimed at a service that is not a
-    DGS node cannot handshake with our CA. That is a design fact worth knowing before someone puts a
-    node behind a TLS-terminating proxy.
-  - `socket_framing` injects a corrupt length with a raw `::send` on the descriptor, underneath TLS. It
-    measures a plain-TCP property and cannot mean anything through a record layer.
-  - the other five (`client_e2e`, `validator_e2e`, `action_e2e`, `handoff_e2e`, `zone_policy_e2e`)
-    are **not diagnosed**. Their harnesses do use `TCPSocket`, so "the fake server speaks plain TCP" is
-    not the explanation; `validator_e2e` fails to connect to the node it spawned and then dies of
-    SIGPIPE. Not investigated further, and saying so is the point.
+- **With mutual TLS on, a PLAYER cannot reach the head.** The head's port serves nodes and players
+  alike, and mutual TLS demands a certificate from the cluster CA from whoever connects. Nodes get one
+  from cert-manager; a player's client has none, and the login API that would issue a short-lived one
+  per session does not exist (see the login item above). The fix is a second, server-auth-only
+  listener for players — not written.
+- **The TLS handshake is still synchronous inside `accept()`.** Bounded (`DGS_TLS_HANDSHAKE_MS`, 5 s),
+  but a peer that opens a TCP connection and never starts the handshake still costs a node's loop up to
+  that long, once per connection. The frame reads no longer block (see *Attacking it on purpose*); the
+  handshake needs the same treatment (a non-blocking state machine per connection).
+- **The server certificate's identity is checked; the client's is not.** A connector verifies the
+  peer is the host it dialled; a listener accepts any certificate the CA signed, so a compromised
+  zone's certificate is still accepted by the validator as a *client*. Authorising by role (which
+  certificate may send which packets) is not done.
+- **`socket_framing` cannot run with TLS on** — it injects a corrupt length with a raw `::send`
+  underneath the record layer, a plain-TCP property. Every other test runs both ways; the persistence
+  tests need a plain socket to probe Mongo, so the TLS CI job has no database.
+- **MongoDB has no authentication** in the manifests, and `MONGO_URI` carries no credentials. The
+  NetworkPolicy lets only `persistence` reach it; that is the only thing standing in front of it.
 - **It has never run on more than one machine.** Every number here is loopback on one box. The k8s and
-  terraform manifests exist and have not been exercised against a real cluster.
-- **CI has still never run on GitHub.** The workflow now runs green in a clean `ubuntu:22.04`
-  container (28/28, live database included) and both jobs were fixed on the strength of that, but no
-  run has happened on a real runner.
+  terraform manifests are checked statically (Trivy, Kubescape, Kyverno offline) but have not been
+  exercised against a real cluster, and the Terraform has never met an AWS account.
+- **CI has still never run on GitHub** as of this writing: everything in `.github/workflows/` was run
+  locally step by step and linted with actionlint, which is not the same thing. Image signing (Cosign
+  keyless) and its admission policy can only be proved on a real `main` push.
 
 ---
 

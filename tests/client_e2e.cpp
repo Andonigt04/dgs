@@ -26,6 +26,7 @@
 #include "include/dgs/packet.h"
 
 #include <httplib.h>
+#include <memory>
 
 #include <sys/socket.h>
 #include <signal.h>
@@ -68,7 +69,13 @@ static std::atomic<int>  g_socialFd{-1};
 static std::atomic<int>  g_answerPort{kZoneAPort};   // which zone the head points the client at
 static std::atomic<int>  g_headFd{-1};         // so the test can push packets down to the client
 
-static DGS::TCPSocket g_wire;                  // only for send/receive over an arbitrary fd
+// ⚠️ The socket that ACCEPTED a connection is the only one that can write to it. A spare
+// `TCPSocket` used to send "over an arbitrary fd", which over plain TCP is just `send(2)` — but under
+// TLS the session lives in the accepting socket's per-descriptor table, so the spare wrote PLAIN bytes
+// into an encrypted stream and the client decrypted garbage (the two (8) checks went red with TLS on).
+// The fakes publish their listening socket here instead.
+static std::atomic<DGS::TCPSocket*> g_headSock{nullptr};
+static std::atomic<DGS::TCPSocket*> g_socialSock{nullptr};
 
 /// A stand-in for `social_node`: accepts one connection, counts the chat it is sent, and can push one
 /// back. Chat used to go to the head, which fanned it out to EVERY connection it held — measured at 96
@@ -77,7 +84,9 @@ static DGS::TCPSocket g_wire;                  // only for send/receive over an 
 static void fakeSocial(std::atomic<bool>& ready)
 {
     DGS::TCPSocket s;
+    s.setPlayerFacing(true);   // it plays the social node's PLAYER port (what a game client talks to)
     if (!s.listen(kSocialPort)) { ready = true; return; }
+    g_socialSock = &s;
     { timeval tv{}; tv.tv_usec = 200000;
       setsockopt(s.getSocketFD(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)); }
     ready = true;
@@ -104,7 +113,9 @@ static void fakeSocial(std::atomic<bool>& ready)
 static void fakeHead(std::atomic<bool>& ready)
 {
     DGS::TCPSocket s;
+    s.setPlayerFacing(true);   // it plays the head's PLAYER port (what a game client talks to)
     if (!s.listen(kHeadPort)) { ready = true; return; }
+    g_headSock = &s;
     { timeval ta{}; ta.tv_usec = 200000;
       setsockopt(s.getSocketFD(), SOL_SOCKET, SO_RCVTIMEO, &ta, sizeof(ta)); }
     ready = true;
@@ -192,7 +203,14 @@ int main()
 {
     signal(SIGPIPE, SIG_IGN);
 
-    httplib::Server api;
+    // The client logs in over HTTPS whenever it has a CA (the CI's TLS job sets DGS_TLS_*): then the fake
+    // login must speak HTTPS too, with the node certificate (its SAN carries 127.0.0.1).
+    const char* tlsCert = std::getenv("DGS_TLS_CERT");
+    const char* tlsKey  = std::getenv("DGS_TLS_KEY");
+    std::unique_ptr<httplib::Server> apiPtr = (tlsCert && tlsKey && *tlsCert && *tlsKey)
+        ? std::unique_ptr<httplib::Server>(new httplib::SSLServer(tlsCert, tlsKey))
+        : std::unique_ptr<httplib::Server>(new httplib::Server());
+    httplib::Server& api = *apiPtr;
     api.Post("/api/auth/login", [](const httplib::Request&, httplib::Response& res) {
         ++g_loginCalls;
         if (g_loginOk) res.set_content(R"({"token":"t"})", "application/json");
@@ -210,7 +228,7 @@ int main()
     std::thread tSo(fakeSocial, std::ref(so));
     while (!so) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     setenv("SOCIAL_HOST", "127.0.0.1", 1);
-    setenv("SOCIAL_TCP_PORT", std::to_string(kSocialPort).c_str(), 1);
+    setenv("SOCIAL_PLAYER_PORT", std::to_string(kSocialPort).c_str(), 1);
     while (!h || !za || !zb) std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
     check(api.is_running(), "the fake login API is up");
@@ -358,13 +376,13 @@ int main()
         if (fd >= 0) {
             DGS::EntityTransfer e{}; e.uuid = 4242; e.chunkX = 5;
             DGS::Packet pe; pe.pack(e);
-            g_wire.send(fd, pe.getRawData(), pe.getSize());
+            g_headSock.load()->send(fd, pe.getRawData(), pe.getSize());
 
             // The chat comes back on the SOCIAL link, which is where it lives now.
             DGS::ChatMessage cm{}; cm.uuid = 9; std::snprintf(cm.text, sizeof(cm.text), "eco");
             DGS::Packet pc; pc.pack(cm);
             const int sfd = g_socialFd.load();
-            if (sfd >= 0) g_wire.send(sfd, pc.getRawData(), pc.getSize());
+            if (sfd >= 0) g_socialSock.load()->send(sfd, pc.getRawData(), pc.getSize());
 
             std::vector<DGS::EntityTransfer> ents;
             std::vector<DGS::ChatMessage>    chats;

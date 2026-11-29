@@ -34,7 +34,7 @@ resource "kubernetes_deployment" "zone_node" {
           image = var.image
           image_pull_policy = "IfNotPresent"
           port {
-            container_port = 42425
+            container_port = 24425
             protocol       = "UDP"
           }
           env {
@@ -43,7 +43,7 @@ resource "kubernetes_deployment" "zone_node" {
           }
           env {
             name  = "HEAD_SERVER_PORT"
-            value = "42424"
+            value = "24424"
           }
           env {
             name  = "CHUNK_X_MIN"
@@ -71,7 +71,7 @@ resource "kubernetes_deployment" "zone_node" {
           }
           env {
             name  = "ZONE_UDP_PORT"
-            value = "42425"
+            value = "24425"
           }
           env {
             name  = "MY_POD_IP"
@@ -97,8 +97,8 @@ resource "kubernetes_service" "zone_node" {
     selector = { app = "zone-node" }
     port {
       name        = "udp"
-      port        = 42425
-      target_port = 42425
+      port        = 24425
+      target_port = 24425
       protocol    = "UDP"
       node_port   = 30425
     }

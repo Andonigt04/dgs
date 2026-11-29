@@ -10,34 +10,85 @@ spec:
       app: validador
   template:
     metadata:
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9464"
+        prometheus.io/path: "/metrics"
       labels:
         app: validador
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       initContainers:
         - name: wait-head-server
           image: busybox:1.36
-          command: ['sh', '-c', 'until nc -z head-server 42424; do echo waiting for head-server; sleep 2; done']
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+          command: ['sh', '-c', 'until nc -z head-server 24424; do echo waiting for head-server; sleep 2; done']
+          resources:
+            requests:
+              cpu: "10m"
+              memory: "16Mi"
+            limits:
+              cpu: "100m"
+              memory: "32Mi"
       containers:
         - name: validador
           image: dgs-validador-node:latest
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: Never
           env:
+            # GET /metrics (include/dgs/metrics.h), scraped by k8s/monitoring. Only Prometheus may reach
+            # it (k8s/network/policies.yaml, allow-metrics-scrape).
+            - name: METRICS_PORT
+              value: "9464"
+            # Mutual TLS, from the cert-manager Secret mounted below (k8s/tls/certificates.yaml).
+            - name: DGS_TLS_CERT
+              value: /etc/dgs/tls/tls.crt
+            - name: DGS_TLS_KEY
+              value: /etc/dgs/tls/tls.key
+            - name: DGS_TLS_CA
+              value: /etc/dgs/tls/ca.crt
             - name: HEAD_SERVER_HOST
               value: "head-server"
             - name: HEAD_SERVER_PORT
-              value: "42424"
+              value: "24424"
             - name: PERSISTENCE_HOST
               value: "persistence"
             - name: PERSISTENCE_PORT
-              value: "42429"
+              value: "24429"
             - name: VALIDADOR_UDP_PORT
-              value: "42427"
+              value: "24427"
             - name: VALIDADOR_TCP_PORT
-              value: "42428"
+              value: "24428"
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/dgs/tls
+              readOnly: true
+            - name: work
+              mountPath: /var/lib/dgs
           ports:
-            - containerPort: 42427
+            - name: metrics
+              containerPort: 9464
+              protocol: TCP
+            - containerPort: 24427
               protocol: UDP
-            - containerPort: 42428
+            - containerPort: 24428
           resources:
             requests:
               cpu: "100m"
@@ -45,3 +96,10 @@ spec:
             limits:
               cpu: "1"
               memory: "512Mi"
+      volumes:
+        - name: tls
+          secret:
+            secretName: validador-tls
+            defaultMode: 0440   # group-readable: fsGroup 10001 is how the non-root node reads it
+        - name: work
+          emptyDir: {}

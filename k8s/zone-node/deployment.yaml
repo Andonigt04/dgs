@@ -10,18 +10,47 @@ spec:
       app: zone-node
   template:
     metadata:
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9464"
+        prometheus.io/path: "/metrics"
       labels:
         app: zone-node
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: zone-node
           image: dgs-zone-node:latest
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: Never
           env:
+            # GET /metrics (include/dgs/metrics.h), scraped by k8s/monitoring. Only Prometheus may reach
+            # it (k8s/network/policies.yaml, allow-metrics-scrape).
+            - name: METRICS_PORT
+              value: "9464"
+            # Mutual TLS, from the cert-manager Secret mounted below (k8s/tls/certificates.yaml).
+            - name: DGS_TLS_CERT
+              value: /etc/dgs/tls/tls.crt
+            - name: DGS_TLS_KEY
+              value: /etc/dgs/tls/tls.key
+            - name: DGS_TLS_CA
+              value: /etc/dgs/tls/ca.crt
             - name: HEAD_SERVER_HOST
               value: "head-server"
             - name: HEAD_SERVER_PORT
-              value: "42424"
+              value: "24424"
             - name: CHUNK_X_MIN
               value: "0"
             - name: CHUNK_X_MAX
@@ -35,7 +64,7 @@ spec:
             - name: CHUNK_Z_MAX
               value: "100"
             - name: ZONE_UDP_PORT
-              value: "42425"
+              value: "24425"
             - name: MY_POD_IP
               valueFrom:
                 fieldRef:
@@ -51,15 +80,6 @@ spec:
             #     secretKeyRef:
             #       name: dgs-cluster
             #       key: secret
-            # Mutual TLS on the control plane. Also absent on purpose: with these unset the links are
-            # plain TCP, and every node says so. Mount a per-node certificate and the CA, and set all
-            # three or none — a node with certificates cannot talk to one without them.
-            # - name: DGS_TLS_CERT
-            #   value: /etc/dgs/tls/node.crt
-            # - name: DGS_TLS_KEY
-            #   value: /etc/dgs/tls/node.key
-            # - name: DGS_TLS_CA
-            #   value: /etc/dgs/tls/ca.crt
             # The UDP game plane (positions and the zone's broadcast). Absent = in clear. It has to
             # match on the ZONE, the CLIENTS and the viewer; a deployment would hand it to a client
             # per session from the login API rather than shipping one value everywhere.
@@ -68,7 +88,7 @@ spec:
             #     secretKeyRef:
             #       name: dgs-udp
             #       key: key
-            # Read-only observer feed (dgs_viewer and ops tooling). DELIBERATELY ABSENT: with no token
+            # Read-only observer feed (the engine's --debug-client and ops tooling). DELIBERATELY ABSENT: with no token
             # the zone refuses every observer, and that is the right default in a cluster — the feed is
             # every entity's position ten times a second. To enable it, create the secret and uncomment:
             #   kubectl -n dgs create secret generic dgs-observe \
@@ -78,8 +98,17 @@ spec:
             #     secretKeyRef:
             #       name: dgs-observe
             #       key: token
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/dgs/tls
+              readOnly: true
+            - name: work
+              mountPath: /var/lib/dgs
           ports:
-            - containerPort: 42425
+            - name: metrics
+              containerPort: 9464
+              protocol: TCP
+            - containerPort: 24425
               protocol: UDP
           resources:
             requests:
@@ -88,3 +117,10 @@ spec:
             limits:
               cpu: "1"
               memory: "512Mi"
+      volumes:
+        - name: tls
+          secret:
+            secretName: zone-node-tls
+            defaultMode: 0440   # group-readable: fsGroup 10001 is how the non-root node reads it
+        - name: work
+          emptyDir: {}

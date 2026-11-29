@@ -1,0 +1,56 @@
+# clang-tidy, gating in CI (`.github/workflows/security.yml`): every check enabled here is an ERROR.
+#
+# Enabled: the static analyzer (security, core, unix, C++ memory) and the bugprone/cert checks that
+# catch real defects — use-after-move, memory comparison of padded types, command processors,
+# dangling handles, sizeof misuse, bad string construction, infinite loops...
+#
+# Disabled, each one measured on this code base (28-11-2026, clang-tidy 23) and found to be style or
+# a pattern this code uses on purpose, not a defect. Turning one back on is welcome — together with the
+# fixes, so CI stays green:
+#   signed-bitwise (258)            byte packing on int-promoted uint8_t, the whole wire format
+#   easily-swappable-parameters (80) (x, y, z) signatures; a check against 3D coordinates
+#   narrowing-conversions (64)       size_t → int at syscall boundaries, all range-checked
+#   unchecked-string-to-number / cert-err34-c (64)  atoi on env vars with documented defaults
+#   cert-dcl03-c (48)                static_assert style
+#   invalid-enum-default-initialization (21)  `T x{}` on enums whose 0 is PKT_NONE / a valid default
+#   branch-clone (18), switch-missing-default-case (5), assignment-in-if-condition, empty-catch:
+#                                    readability; every empty catch here is "drop the bad packet"
+#   cert-err33-c (13)                unchecked printf/fclose returns
+#   implicit-widening-of-multiplication-result (3)  constant-sized products (32*2, 3*buckets*2)
+#   exception-escape                 `main` may throw on start-up misconfiguration; that is the exit
+#   throwing-static-initialization / cert-err58-cpp, reserved-identifier / cert-dcl37/51,
+#   derived-method-shadowing-base-method, cert-int09-c, cert-dcl16-c: style
+Checks: >
+  -*,
+  clang-analyzer-core.*,
+  clang-analyzer-cplusplus.*,
+  clang-analyzer-security.*,
+  clang-analyzer-unix.*,
+  clang-analyzer-deadcode.*,
+  bugprone-*,
+  cert-*,
+  -bugprone-signed-bitwise,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  -bugprone-unchecked-string-to-number-conversion,
+  -cert-err34-c,
+  -cert-dcl03-c,
+  -bugprone-invalid-enum-default-initialization,
+  -bugprone-branch-clone,
+  -bugprone-switch-missing-default-case,
+  -bugprone-assignment-in-if-condition,
+  -bugprone-empty-catch,
+  -cert-err33-c,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-exception-escape,
+  -bugprone-throwing-static-initialization,
+  -cert-err58-cpp,
+  -bugprone-reserved-identifier,
+  -cert-dcl37-c,
+  -cert-dcl51-cpp,
+  -bugprone-derived-method-shadowing-base-method,
+  -cert-int09-c,
+  -cert-dcl16-c
+WarningsAsErrors: '*'
+# The project's own headers (orchestrator.h holds most of the head's logic); not third_party/.
+HeaderFilterRegex: '.*/(include|nodes|src)/.*'

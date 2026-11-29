@@ -1,21 +1,33 @@
 name: CI
 
+# EVERY push, on EVERY branch, and every pull request. It used to be `branches: [main]` only, so work
+# on any other branch — which is where work happens — was never tested until it was merged.
 on:
   push:
-    branches: [main]
+    branches: ['**']
   pull_request:
-    branches: [main]
+  workflow_dispatch: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  MONGOCXX_VERSION: "3.11.0"
+  MONGOCXX_PREFIX: /opt/mongocxx
 
 jobs:
+  # ── The suite, as shipped: Release, real MongoDB ────────────────────────────────────────────────
   build-and-test:
     runs-on: ubuntu-22.04
 
-    # A REAL MongoDB, because `persistence_e2e` has two halves and they need opposite things: the first
+    # A REAL MongoDB, because `persistence_e2e` has two halves that need opposite things: the first
     # needs the database DEAD (it points at a closed port itself) and the second needs it ALIVE, to
-    # prove an entity written by one process comes back out of the database in another. Without this
-    # service the live half skips, and a skip nobody notices is a test that does not exist — which is
-    # why `DGS_REQUIRE_MONGO` below turns the skip into a failure here, where the database is
-    # guaranteed to be present.
+    # prove an entity written by one process comes back out in another. `DGS_REQUIRE_MONGO` turns a
+    # skipped live half into a failure here, where the database is guaranteed to be present.
     services:
       mongo:
         image: mongo:7
@@ -31,171 +43,212 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install dependencies
+        # `python3` is not decoration: mongocxx needs it to work out BUILD_VERSION when that is not
+        # given, and the runner image only happens to ship it. Declared, not assumed.
         run: |
-          # ⚠️ `python3` IS NOT DECORATION, and `libmongoc-dev`/`libbson-dev` WERE NOT USED.
-          # Running this job in a clean ubuntu:22.04 container is what showed both. mongocxx needs
-          # Python to work out its BUILD_VERSION and stopped dead without it ("BUILD_VERSION not
-          # specified and could not be calculated"); GitHub's runner image happens to ship Python, so
-          # that would have stayed hidden here until the image changed — depending on something the
-          # workflow never declares is how a green pipeline turns red for no apparent reason. And
-          # mongocxx ignored the apt C driver entirely: "No MongoDB C Driver path provided via
-          # CMAKE_PREFIX_PATH, will download C driver version 1.28.0". Two packages installed on
-          # every run for nothing.
           sudo apt-get update
-          sudo apt-get install -y \
-            cmake build-essential libssl-dev python3 \
-            libsasl2-dev pkg-config
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build build-essential libssl-dev python3 libsasl2-dev pkg-config
 
-      - name: Install mongocxx
+      - name: Cache mongocxx
+        id: mongo-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.MONGOCXX_PREFIX }}
+          key: mongocxx-${{ env.MONGOCXX_VERSION }}-ubuntu22-v1
+
+      - name: Build mongocxx (cache miss)
+        if: steps.mongo-cache.outputs.cache-hit != 'true'
+        # r3.11.0 is the version `persistance_node` and `persistence_e2e` were built and run against;
+        # CI compiles the same one, not a nearby guess. It downloads its own C driver (1.28.0) —
+        # installing libmongoc-dev from apt does nothing, it is ignored.
         run: |
-          # r3.11.0 is the version `persistance_node` and `persistence_e2e` were built and run
-          # against locally; CI should compile the same one, not a nearby guess.
-          git clone --depth 1 --branch r3.11.0 https://github.com/mongodb/mongo-cxx-driver.git
-          cmake -S mongo-cxx-driver -B mongo-cxx-driver/build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX=/usr/local \
-            -DBUILD_SHARED_LIBS=ON \
-            -DENABLE_TESTS=OFF \
-            -DBUILD_VERSION=3.11.0
-          sudo cmake --build mongo-cxx-driver/build --target install -j$(nproc)
-          sudo ldconfig
+          git clone --depth 1 --branch r${MONGOCXX_VERSION} https://github.com/mongodb/mongo-cxx-driver.git
+          cmake -S mongo-cxx-driver -B mongo-cxx-driver/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=${MONGOCXX_PREFIX} \
+            -DBUILD_SHARED_LIBS=ON -DENABLE_TESTS=OFF -DBUILD_VERSION=${MONGOCXX_VERSION}
+          sudo cmake --build mongo-cxx-driver/build --target install
 
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=${MONGOCXX_PREFIX}
 
-      - name: Build nodes
-        run: |
-          # ⚠️ `social_node` is on this list ON PURPOSE: it was not, and so it went a long time
-          # WITHOUT BEING COMPILED and nobody noticed (`PKT_SOCIAL_DELTA`/`PKT_CHAT` unqualified).
-          # A target CI does not build rots in silence.
-          # The TOOLS are on this list for the same reason `social_node` is: a target CI does not
-          # build rots in silence, and `load_zone` / `fill_world` are how every capacity number in the
-          # README was produced. A benchmark that no longer compiles is a number nobody can check.
-          cmake --build build -j$(nproc) --target \
-            head_server_node zone_node social_node \
-            validador_node persistance_node dgs_client dgs \
-            load_zone fill_world demo_player
+      # EVERYTHING the configuration declares. This used to be two hand-kept target lists, and both
+      # rotted the way hand-kept lists do: `social_node` was missing (and went uncompiled for weeks),
+      # and the TSan job's list was short by ELEVEN, which only showed when it finally ran. `ctest`
+      # runs every test CMake registers, so the build must produce every target CMake declares.
+      - name: Build
+        run: cmake --build build
 
-      - name: Build tests
-        run: |
-          cmake --build build -j$(nproc) --target \
-            ping_pong_test logger_test thread_pool_test wire_test socket_framing_test auth_e2e_test cli_test tls_test udp_crypto_test robust_test \
-            spawn_parity_test validator_e2e_test zone_e2e_test \
-            reconnect_e2e_test action_e2e_test ghost_e2e_test \
-            social_e2e_test persistence_e2e_test net_degraded_test \
-            zone_policy_e2e_test head_routing_e2e_test orchestrator_test client_e2e_test \
-            viewer_e2e_test restore_e2e_test handoff_e2e_test social_persist_e2e_test interest_e2e_test \
-            world_object_e2e_test client_handoff_e2e_test client_world_e2e_test \
-            split_resize_e2e_test client_claims_e2e_test place_action_e2e_test s1_jitter_e2e_test \
-            stub_rules stub_rules_actions
-
-      # ⚠️ NO `|| true`. Three of the four tests used to run as `timeout 5 ... || true`, so their
-      # result was thrown away: `ping_pong_test` — the only real round trip against the server —
-      # could not fail the build even if it tried. And none of them checked anything: all three did
-      # `return 0` regardless. Rewritten to give a verdict, and now that verdict rules. The timeout
-      # lives in CTest (60 s), and `ping_pong_test` starts and kills the node itself.
       - name: Generate TLS certificates for the tests
         run: ./tools/tls/make_certs.sh /tmp/dgs-tls
 
-      - name: Run tests
+      # No `|| true` anywhere: the verdict rules. Timeouts live in CTest.
+      - name: Test
         env:
-          # The live half of `persistence_e2e` must RUN here, not skip: the service above provides it.
           DGS_REQUIRE_MONGO: "1"
           MONGO_HOST: "127.0.0.1"
           MONGO_PORT: "27017"
+          LD_LIBRARY_PATH: ${{ env.MONGOCXX_PREFIX }}/lib
         run: ctest --test-dir build --output-on-failure
 
-  # The same tests, under ThreadSanitizer. It is a separate job rather than part of the main one
-  # because TSan shifts the timings enough that a failure here does not mean the same thing as there —
-  # and because an instrumented run takes several times longer.
-  #
-  # Verified before writing this, with a counter-proof: with `stop` written unsynchronised TSan reports
-  # `data race ... thread_pool.h:60 in workersLoop()`; with the write under the mutex, clean.
-  tsan:
+  # ── AddressSanitizer + UBSan over the whole suite, nodes included ───────────────────────────────
+  asan:
     runs-on: ubuntu-22.04
     needs: build-and-test
-
     steps:
       - uses: actions/checkout@v4
-
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake build-essential libssl-dev pkg-config
-
-      - name: Configure with ThreadSanitizer
-        run: cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DDGS_TSAN=ON
-
+          sudo apt-get install -y --no-install-recommends cmake ninja-build build-essential libssl-dev pkg-config
+      - name: Configure with ASan + UBSan
+        run: cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DDGS_ASAN=ON
       - name: Build
-        run: |
-          # ⚠️ THIS LIST WAS SHORT BY ELEVEN, and nobody knew because this job has never run. `ctest`
-          # executes every test CMake registers, not only the ones a job happened to build, so a test
-          # whose binary — or whose NODE — is missing fails with "unable to find executable". It built
-          # `head_server_node`, `validador_node` and `stub_rules` and then ran tests that spawn
-          # `zone_node`, `social_node` and `dgs`, plus four test executables it never compiled.
-          # Cross-checked by parsing `add_test` against this list rather than by reading it.
-          #
-          # The mongo-dependent targets are absent ON PURPOSE: this job does not install mongocxx, so
-          # CMake does not declare them and CTest does not register their tests either.
-          cmake --build build-tsan -j$(nproc) --target \
-            head_server_node zone_node social_node validador_node dgs stub_rules \
-            ping_pong_test logger_test thread_pool_test wire_test socket_framing_test \
-            auth_e2e_test cli_test tls_test udp_crypto_test robust_test \
-            spawn_parity_test validator_e2e_test zone_e2e_test orchestrator_test \
-            reconnect_e2e_test action_e2e_test ghost_e2e_test viewer_e2e_test interest_e2e_test \
-            social_e2e_test net_degraded_test \
-            zone_policy_e2e_test head_routing_e2e_test handoff_e2e_test \
-            world_object_e2e_test client_handoff_e2e_test client_world_e2e_test stub_rules_actions \
-            split_resize_e2e_test client_claims_e2e_test place_action_e2e_test s1_jitter_e2e_test
-
+        run: cmake --build build-asan
       - name: Generate TLS certificates for the tests
         run: ./tools/tls/make_certs.sh /tmp/dgs-tls
+      # ⚠️ `log_path`, and the step after it, are the point of this job. The e2e tests start the nodes
+      # as CHILD processes with their stdout sent to /dev/null, and a test that kills its node at the
+      # end does not look at how the node died — so a heap overflow inside `zone_node` could print its
+      # report into nothing and the test still pass. With `log_path` EVERY process that hits a report
+      # leaves a file, and any file is a failure.
+      - name: Test under ASan + UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=1:log_path=/tmp/san/asan
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1:log_path=/tmp/san/ubsan
+        run: |
+          mkdir -p /tmp/san
+          ctest --test-dir build-asan --output-on-failure
+      - name: Fail on any sanitizer report from any process
+        if: always()
+        run: |
+          if ls /tmp/san/* >/dev/null 2>&1; then
+            for f in /tmp/san/*; do echo "=== $f"; cat "$f"; done
+            exit 1
+          fi
+          echo "no sanitizer reports"
 
-      - name: Run tests under TSan
-        # ⚠️ THE TWO TESTS THAT LINK `DGS::Client` ARE EXCLUDED, and this is a ThreadSanitizer/libstdc++
-        # artefact, not a bug in the client — established rather than assumed. The reports were a "double lock of a mutex" in
-        # `recvLoop` plus data races on `m_incomingChats`, with TSan printing `mutexes: write M100` on
-        # BOTH sides: reader and writer hold the same `m_mtx`, which is not something TSan reports.
-        # It reproduces 5 runs out of 5 on gcc 11 (Ubuntu 22.04) and 0 out of 6 on gcc 16, and the
-        # mutex TSan names is the one `queryZone` takes around `m_zoneCv.wait_for`.
-        #
-        # Reduced to 25 lines with no bug in them — a `unique_lock` + `cv.wait_for` on one thread, a
-        # `lock_guard` + notify on the other — and gcc 11 still reports the same double lock. The
-        # explicit-loop form of `wait_for` reports it too, so it is `wait_for` itself: TSan loses the
-        # mutex across its internal unlock/relock and every later access under it looks unsynchronised.
-        # `tests/` has nothing to fix here; the exclusion is named, with its reason, which is not the
-        # `|| true` this repository used to hide verdicts behind.
-        #
-        # `client_handoff_e2e` and `client_world_e2e` join it for exactly the same reason and no other:
-        # they drive the real `DGS::Client`, so they inherit the same `wait_for`. Verified by running it alone under TSan in
-        # the CI container — the two warnings are that same `recvLoop` double lock, and the test itself
-        # comes back **8 OK · 0 FAILED**, with the handoff completing (transfers 2, acked 2,
-        # promotions 2). It is excluded because of the instrumentation, not because it is unhappy.
-        run: ctest --test-dir build-tsan --output-on-failure -E '^client_(e2e|handoff_e2e|world_e2e)$'
-
-  docker-build:
+  # ── ThreadSanitizer ─────────────────────────────────────────────────────────────────────────────
+  # Separate because TSan shifts timings enough that a failure here does not mean the same thing.
+  tsan:
     runs-on: ubuntu-22.04
     needs: build-and-test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build build-essential libssl-dev pkg-config
+      - name: Configure with ThreadSanitizer
+        run: cmake -S . -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DDGS_TSAN=ON
+      - name: Build
+        run: cmake --build build-tsan
+      - name: Generate TLS certificates for the tests
+        run: ./tools/tls/make_certs.sh /tmp/dgs-tls
+      # ⚠️ THE THREE TESTS THAT DRIVE `DGS::Client` ARE EXCLUDED, and it is a ThreadSanitizer/libstdc++
+      # artefact on gcc 11, not a bug in the client — established, not assumed: reduced to 25 lines of
+      # `unique_lock` + `cv.wait_for` with no bug in them and gcc 11's TSan still reports a "double
+      # lock"; 5/5 runs on gcc 11, 0/6 on gcc 16. Run alone, `client_handoff_e2e` comes back 8 OK.
+      - name: Test under TSan
+        run: ctest --test-dir build-tsan --output-on-failure -E '^client_(e2e|handoff_e2e|world_e2e)$'
 
+  # ── The whole suite with mutual TLS ON ──────────────────────────────────────────────────────────
+  # The suite above runs with TLS off, so for a long time nobody knew what TLS broke: the first run with
+  # certificates came back 13 red. Every test here runs with DGS_TLS_* set for the test AND every node
+  # it spawns. One exclusion, by name:
+  #   socket_framing  injects a corrupt length with a raw ::send UNDER the record layer; it measures a
+  #                   plain-TCP property that cannot mean anything through TLS (the framing over TLS is
+  #                   covered by tls_test phase F).
+  # No MongoDB here on purpose: the persistence tests probe Mongo with a `TCPSocket`, and TLS is a
+  # per-process switch — a socket aimed at a service that is not a DGS node cannot handshake with our CA.
+  tls:
+    runs-on: ubuntu-22.04
+    needs: build-and-test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build build-essential libssl-dev pkg-config
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build
+      - name: Generate TLS certificates
+        run: ./tools/tls/make_certs.sh /tmp/dgs-tls
+      - name: Test with TLS on everywhere
+        env:
+          DGS_TLS_CERT: /tmp/dgs-tls/node.crt
+          DGS_TLS_KEY: /tmp/dgs-tls/node.key
+          DGS_TLS_CA: /tmp/dgs-tls/ca.crt
+        run: ctest --test-dir build --output-on-failure -E '^socket_framing$'
+
+  # ── Images: build, scan, and (on main) sign ─────────────────────────────────────────────────────
+  images:
+    runs-on: ubuntu-22.04
+    needs: build-and-test
+    permissions:
+      contents: read
+      packages: write     # push to ghcr.io (main only)
+      id-token: write     # keyless Cosign signing via the workflow's OIDC identity (main only)
+    env:
+      REGISTRY: ghcr.io/${{ github.repository_owner }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+      - name: Install trivy (pinned + sha256)
+        run: ./tools/ci/install_tools.sh "$HOME/.local/bin" trivy && echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Build base image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: docker/Dockerfile.base
-          tags: dgs-base:latest
-          load: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+        run: docker build -f docker/Dockerfile.base -t dgs-base:latest .
 
       - name: Build service images
         run: |
-          docker build -f docker/Dockerfile.head_server      -t dgs-head-server:latest      .
-          docker build -f docker/Dockerfile.zone_node        -t dgs-zone-node:latest        .
-          docker build -f docker/Dockerfile.validador_node   -t dgs-validador-node:latest   .
-          docker build -f docker/Dockerfile.persistence_node -t dgs-persistence-node:latest .
+          for n in head_server zone_node validador_node persistence_node social_node world_node login_node; do
+            tag="dgs-$(echo $n | tr _ -)"
+            docker build -f docker/Dockerfile.$n -t "$tag:ci" .
+          done
+          docker images | grep '^dgs-'
+
+      # Each image must at least START: the validator image shipped without libssl3 and could not
+      # load its own binary, and nothing noticed because nothing ever ran it.
+      - name: Smoke-run every image (loads its shared libraries)
+        run: |
+          for img in $(docker images --format '{{.Repository}}:{{.Tag}}' | grep -E '^dgs-.*:ci$'); do
+            bin=$(docker inspect -f '{{index .Config.Cmd 0}}' "$img")
+            docker run --rm --entrypoint sh "$img" -c "ldd /usr/local/bin/$bin | grep -q 'not found' && { ldd /usr/local/bin/$bin; exit 1; } || echo '$img: all libraries resolve'"
+            docker run --rm --entrypoint id "$img" | grep -q 'uid=10001' || { echo "$img does not run as uid 10001"; exit 1; }
+          done
+
+      - name: Trivy image scan (HIGH/CRITICAL with a fix available)
+        run: |
+          for img in $(docker images --format '{{.Repository}}:{{.Tag}}' | grep -E '^dgs-.*:ci$'); do
+            trivy image --quiet --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed "$img"
+          done
+
+      - name: Install Cosign
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: sigstore/cosign-installer@v3
+
+      - name: Log in to ghcr.io
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      # "Sin firma no se despliega": the cluster's Kyverno policy (k8s/policies/verify-images.yaml)
+      # admits only images signed by THIS workflow on THIS repository. Keyless: the signature is bound
+      # to the workflow's OIDC identity, so there is no signing key to leak.
+      - name: Push and sign (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          for img in $(docker images --format '{{.Repository}}' | grep -E '^dgs-' | sort -u); do
+            [ "$img" = dgs-base ] && continue
+            ref="$REGISTRY/$img:${GITHUB_SHA::12}"
+            docker tag "$img:ci" "$ref"
+            docker push "$ref"
+            digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$ref")
+            cosign sign --yes "$digest"
+            cosign verify "$digest" \
+              --certificate-identity-regexp "^https://github.com/${{ github.repository }}/.github/workflows/ci.yml@" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+            echo "signed and verified: $digest"
+          done

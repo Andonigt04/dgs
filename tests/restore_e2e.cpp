@@ -29,7 +29,7 @@
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 #include "include/dgs/network.h"
 #include "include/dgs/packet.h"
-#include "views/viewer_state.h"
+#include "include/dgs/observer.h"
 
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -187,9 +187,9 @@ static void subscribe(DGS::UDPSocket& udp, const char* token = kObserveToken)
 }
 
 /// Watches a zone from the outside for `ms`, as the viewer does. @return what it is serving.
-static DGS::ViewerState watch(DGS::UDPSocket& udp, int ms)
+static DGS::ObserverState watch(DGS::UDPSocket& udp, int ms)
 {
-    DGS::ViewerState st(kChunkM, /*ttlMs*/ 5000);
+    DGS::ObserverState st(kChunkM, /*ttlMs*/ 5000);
     uint8_t buf[8192];
     std::string from; int port = 0;
     const uint64_t until = nowMs() + (uint64_t)ms;
@@ -299,7 +299,7 @@ int main(int argc, char** argv)
     viewer.bind(0);
     { timeval tv{}; tv.tv_usec = 50000;
       setsockopt(viewer.getSocketFD(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)); }
-    DGS::ViewerState seen = watch(viewer, 1500);
+    DGS::ObserverState seen = watch(viewer, 1500);
     std::printf("    an outside observer of zone B sees %zu entities\n", seen.entityCount());
     check(seen.entityCount() == (size_t)kPlayers,
           "and it BROADCASTS them: the restored world is visible from outside, not just counted");

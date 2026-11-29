@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <iostream>
 #include <map>
 #include <stdexcept>
 
@@ -366,15 +367,37 @@ namespace DGS
                 handlers[type] = handler;
             }
 
-            void dispatch(int fd, Packet& p) {
-                PacketType type = p.getType();
-                if (handlers.count(type)) {
-                    handlers[type](fd, p);
+            /// @return false if the handler REJECTED the packet (it threw while decoding it).
+            ///
+            /// ⚠️ A MALFORMED PACKET COSTS THAT PACKET, NEVER THE PROCESS. The decoders throw on a short
+            /// or lying buffer — correctly — and nothing here caught it, so the exception unwound out of
+            /// the head's epoll loop and `std::terminate` killed the orchestrator. Found by
+            /// `tools/fuzz/boofuzz_nodes.py` on its SECOND test case: a frame of length 1 holding the
+            /// single byte PKT_ZONE_QUERY (5 bytes on the wire, from anyone — zone queries are open to
+            /// clients, so node authentication does not stand in front of it) took the whole cluster's
+            /// head down. libFuzzer could not see it: in-process, the throw IS the correct outcome; the
+            /// bug was the caller that did not expect one.
+            bool dispatch(int fd, Packet& p) {
+                const PacketType type = p.getType();
+                auto it = handlers.find(type);
+                if (it == handlers.end()) return true;
+                try {
+                    it->second(fd, p);
+                    return true;
+                } catch (const std::exception& e) {
+                    ++m_rejected;
+                    std::cerr << "[PacketDispatcher] malformed packet type " << (int)type << " ("
+                              << p.getSize() << " B) from fd=" << fd << " dropped: " << e.what() << std::endl;
+                    return false;
                 }
             }
 
+            /// Packets dropped because their handler threw (a node can publish it as a metric).
+            uint64_t rejected() const { return m_rejected; }
+
         private:
             std::map<PacketType, PacketHandler> handlers;
+            uint64_t m_rejected = 0;
     };
 };
 

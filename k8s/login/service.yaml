@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: login
+  namespace: dgs
+spec:
+  selector:
+    app: login
+  ports:
+    - name: https          # expose THIS to players (LoadBalancer / NodePort)
+      port: 24443
+      targetPort: 24443

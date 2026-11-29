@@ -27,7 +27,7 @@
 //
 //   fill_world [count] [seconds]        seconds = 0 -> until Ctrl+C
 //
-//   HEAD_SERVER_HOST / HEAD_SERVER_PORT   who to ask (default 127.0.0.1:42424)
+//   HEAD_SERVER_HOST / HEAD_SERVER_PORT   who to ask (default 127.0.0.1:24424)
 //   FILL_SPREAD_CHUNKS   8      how many chunks to spread them across (1 = all in one scrum)
 //   FILL_CHUNK_BASE      50     the first chunk on X
 //   FILL_CHUNK_BASE_Y/_Z (=X)   the chunk on Y and Z. A real game does NOT spawn on the
@@ -99,6 +99,10 @@ struct Filler
     int      zonePort = 0;
     uint64_t recvCount = 0;
     int      queries = 0;
+    int      crossings = 0;
+    uint64_t lastSelfMs = 0;          // last time the zone echoed THIS player back: "am I in the world?"
+    uint8_t  key[32] = {};            // its OWN session key (DGS_UDP_MASTER): each player speaks as itself
+    bool     ownKey = false;
 };
 
 /// One TCP link to the head, shared. A zone query is a request/response, so it is serialised — and
@@ -146,9 +150,9 @@ int main(int argc, char** argv)
     const int count   = (argc > 1) ? std::atoi(argv[1]) : 32;
     const int seconds = (argc > 2) ? std::atoi(argv[2]) : 0;
 
-    const std::string headHost = std::getenv("HEAD_SERVER_HOST") ? std::getenv("HEAD_SERVER_HOST")
-                                                                 : "127.0.0.1";
-    const int   headPort  = envInt("HEAD_SERVER_PORT", 42424);
+    const std::string headHost = DGS::envOr("HEAD_SERVER_HOST", "127.0.0.1");
+    // The head's PLAYER port (PLAYER_PORT): what a game client talks to. FILL_HEAD_PORT overrides.
+    const int   headPort  = envInt("FILL_HEAD_PORT", 24434);
     const int   spread    = std::max(1, envInt("FILL_SPREAD_CHUNKS", 8));
     const int   base      = envInt("FILL_CHUNK_BASE", 50);
     // ⚠️ Y y Z TIENEN SU PROPIA BASE, y antes valian la de X. Con `FILL_CHUNK_BASE=146089` la multitud
@@ -166,10 +170,14 @@ int main(int argc, char** argv)
     const uint32_t uuidB  = (uint32_t)envInt("FILL_UUID_BASE", 7000);
     const float chunkM    = envFloat("CHUNK_SIZE_M", 1000.0f);
     const int   announceMs= envInt("FILL_ANNOUNCE_MS", 500);
+    // PAYLOAD per update (the game's opaque state: inventory, stats…), 0..MAX_ENTITY_DATA bytes. It rides
+    // every update, every broadcast frame and every handoff — the "lots of data" knob of the stress test.
+    const int   dataBytes = std::clamp(envInt("FILL_DATA_BYTES", 0), 0, (int)DGS::MAX_ENTITY_DATA);
 
     if (count <= 0) { std::printf("nothing to do: count = %d\n", count); return 1; }
 
     HeadLink head;
+    head.sock.setPlayerFacing(true);
     if (!head.sock.connect(headHost, headPort, 3000))
     {
         std::printf("no head at %s:%d — start the cluster first\n", headHost.c_str(), headPort);
@@ -194,6 +202,10 @@ int main(int argc, char** argv)
         f.chunkY  = baseY;
         f.chunkZ  = baseZ;
         f.crosser = i < crossers;
+        // ⚠️ WITH PER-SESSION KEYS EACH PLAYER MUST SPEAK AS ITSELF: the zone binds every uplink to the
+        // session that sealed it (session id == uuid). A filler that sealed every player with one key
+        // would be rejected for all but one — which is the impersonation the zone now refuses.
+        f.ownKey  = DGS::udpSessionKeyFromMaster(f.uuid, f.key);
         f.phase   = 6.2831853f * (float)i / (float)count;
         f.x       = chunkM * 0.5f + patrol * std::cos(f.phase);
         f.z       = chunkM * 0.5f + patrol * std::sin(f.phase);
@@ -279,7 +291,7 @@ int main(int argc, char** argv)
                 // a first version did exactly that, and across 20 s of crossings not one zone logged a
                 // handoff. So: announce here, keep reporting to the old owner for
                 // `FILL_ANNOUNCE_MS`, and only then ask the head where to go next.
-                if (crossed) f.announceUntil = nowMs() + (uint64_t)announceMs;
+                if (crossed) { f.announceUntil = nowMs() + (uint64_t)announceMs; ++f.crossings; }
             }
 
             else
@@ -307,17 +319,36 @@ int main(int argc, char** argv)
             e.angle  = (uint16_t)((int)(f.phase * 10430.0f) & 0xFFFF);
             e.stats.speed[0] = std::max(speed, crossSpeed) * 50.0f;   // far above the truth: S1 is not the subject
             e.stats.health   = 100.0f;
+            if (dataBytes > 0) {
+                e.dataSize = (uint16_t)dataBytes;
+                for (int b = 0; b < dataBytes; ++b) e.data[b] = (uint8_t)(f.uuid + b);   // not compressible-zero
+            }
             DGS::Packet p; p.pack(e);
-            f.sock->send(f.zoneAddr, f.zonePort, p.getRawData(), p.getSize());
+            if (f.ownKey) {
+                std::vector<uint8_t> sealed;
+                if (DGS::sealForUdpAs(f.uuid, f.key, p.getRawData(), p.getSize(), sealed))
+                    f.sock->sendRaw(f.zoneAddr, f.zonePort, sealed.data(), sealed.size());
+            } else
+                f.sock->send(f.zoneAddr, f.zonePort, p.getRawData(), p.getSize());
             ++sent;
 
             // Drain what the zone sends back. Not to use it — to keep the socket buffer from filling
             // and to be able to say the world is actually talking to them.
-            for (int k = 0; k < 32; ++k)
+            // Drain until empty (bounded): with 32 per tick (640/s) a player near a crowd got more than
+            // that, its socket buffer overflowed, and it could lose its own echo — the HARNESS losing the
+            // player, which the stress test then reported as the cluster losing it.
+            for (int k = 0; k < 1024; ++k)
             {
                 const int r = f.sock->receive(drain, sizeof(drain), from, port);
                 if (r <= 0) break;
                 ++f.recvCount;
+                // The zone echoes every player back to itself: hearing OUR uuid is proof the cluster
+                // still has us. A player the handoffs lost stops hearing itself — that is "lost", where
+                // counting entities in zones cannot tell a loss from an at-least-once duplicate.
+                if (drain[0] == DGS::PKT_ENTITY_TRANSFER && r >= 6) {   // type(1) · entity type(1) · uuid(4)
+                    uint32_t u = 0; std::memcpy(&u, drain + 2, 4);
+                    if (u == f.uuid) f.lastSelfMs = nowMs();
+                }
             }
         }
 
@@ -345,5 +376,16 @@ int main(int argc, char** argv)
                 " · %d zone queries\n",
                 total, (unsigned long long)sent, (double)sent / (total > 0 ? total : 1),
                 (unsigned long long)rx, queries);
+    int crossings = 0, placedNow = 0, selfOk = 0;
+    const uint64_t endMs = nowMs();
+    for (const auto& f : fillers) {
+        crossings += f.crossings; placedNow += (f.zonePort > 0);
+        selfOk += (f.lastSelfMs != 0 && endMs - f.lastSelfMs < 2000);   // heard itself in the last 2 s
+    }
+    // One line a harness can parse (tools/stress/stress_cluster.py).
+    std::printf("RESULT players=%d seconds=%.1f sent=%llu target_rate=%d achieved_rate=%.0f received=%llu "
+                "queries=%d crossings=%d placed=%d self_ok=%d\n",
+                count, total, (unsigned long long)sent, hz * count, (double)sent / (total > 0 ? total : 1),
+                (unsigned long long)rx, queries, crossings, placedNow, selfOk);
     return 0;
 }

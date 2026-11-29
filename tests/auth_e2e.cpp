@@ -137,7 +137,7 @@ int main(int argc, char** argv)
     const char* headPath = realpath((argc > 1) ? argv[1] : "./build/head_server_node", abs)
                            ? abs : "./build/head_server_node";
     // The head's listening port is hardcoded in the node.
-    const int kHead = 42424;
+    const int kHead = 24424;
 
     // ══ A + B + C, with a secret ═════════════════════════════════════════════════════════════════
     {

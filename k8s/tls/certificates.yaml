@@ -1,0 +1,152 @@
+# Mutual TLS between the nodes, issued and ROTATED by cert-manager.
+#
+#   dgs-selfsigned (Issuer) ─► dgs-ca (Certificate, isCA) ─► dgs-ca-issuer (Issuer) ─► one Certificate per node
+#
+# One certificate PER NODE, each naming only its own Service. That is what makes the connector's name
+# check (`tlsExpectPeer`, src/network.cpp) mean something: a compromised zone holds a certificate for
+# `zone-node`, and the validator, persistence and the head refuse to be impersonated by it because
+# every connector checks the name it DIALLED. (`tools/tls/make_certs.sh` issues one shared certificate
+# for local runs and tests; that is not what runs here.)
+#
+# 24 h certificates renewed 8 h before expiry, with a NEW key each time. The nodes reload the files
+# when the mounted Secret changes (`TCPSocket::ensureContext`, tls_test phase I), so rotation needs no
+# restart. No CRL/OCSP: short life is the revocation mechanism of an internal PKI.
+#
+# Install cert-manager first:
+#   helm install cert-manager jetstack/cert-manager -n cert-manager --create-namespace --set crds.enabled=true
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: dgs-selfsigned
+  namespace: dgs
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: dgs-ca
+  namespace: dgs
+spec:
+  isCA: true
+  commonName: dgs-cluster-ca
+  secretName: dgs-ca
+  duration: 8760h        # 1 year; the leaves below live 24 h
+  renewBefore: 720h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  issuerRef:
+    name: dgs-selfsigned
+    kind: Issuer
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: dgs-ca-issuer
+  namespace: dgs
+spec:
+  ca:
+    secretName: dgs-ca
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: head-server-tls
+  namespace: dgs
+spec:
+  secretName: head-server-tls
+  duration: 24h
+  renewBefore: 8h
+  dnsNames: [head-server, head-server.dgs.svc, head-server.dgs.svc.cluster.local]
+  usages: [server auth, client auth]
+  privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Always }
+  issuerRef: { name: dgs-ca-issuer, kind: Issuer }
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: zone-node-tls
+  namespace: dgs
+spec:
+  secretName: zone-node-tls
+  duration: 24h
+  renewBefore: 8h
+  dnsNames: [zone-node, zone-node.dgs.svc, zone-node.dgs.svc.cluster.local]
+  usages: [server auth, client auth]
+  privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Always }
+  issuerRef: { name: dgs-ca-issuer, kind: Issuer }
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: validador-tls
+  namespace: dgs
+spec:
+  secretName: validador-tls
+  duration: 24h
+  renewBefore: 8h
+  dnsNames: [validador, validador.dgs.svc, validador.dgs.svc.cluster.local]
+  usages: [server auth, client auth]
+  privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Always }
+  issuerRef: { name: dgs-ca-issuer, kind: Issuer }
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: persistence-tls
+  namespace: dgs
+spec:
+  secretName: persistence-tls
+  duration: 24h
+  renewBefore: 8h
+  dnsNames: [persistence, persistence.dgs.svc, persistence.dgs.svc.cluster.local]
+  usages: [server auth, client auth]
+  privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Always }
+  issuerRef: { name: dgs-ca-issuer, kind: Issuer }
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: social-tls
+  namespace: dgs
+spec:
+  secretName: social-tls
+  duration: 24h
+  renewBefore: 8h
+  dnsNames: [social, social.dgs.svc, social.dgs.svc.cluster.local]
+  usages: [server auth, client auth]
+  privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Always }
+  issuerRef: { name: dgs-ca-issuer, kind: Issuer }
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: world-tls
+  namespace: dgs
+spec:
+  secretName: world-tls
+  duration: 24h
+  renewBefore: 8h
+  dnsNames: [world, world.dgs.svc, world.dgs.svc.cluster.local]
+  usages: [server auth, client auth]
+  privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Always }
+  issuerRef: { name: dgs-ca-issuer, kind: Issuer }
+---
+# login_node's HTTPS certificate. In production players dial a PUBLIC name: add it to dnsNames (or use a
+# public certificate via DGS_PLAYER_TLS_CERT/KEY) — clients check the name.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: login-tls
+  namespace: dgs
+spec:
+  secretName: login-tls
+  duration: 24h
+  renewBefore: 8h
+  dnsNames: [login, login.dgs.svc, login.dgs.svc.cluster.local]
+  usages: [server auth]
+  privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Always }
+  issuerRef: { name: dgs-ca-issuer, kind: Issuer }

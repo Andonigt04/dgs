@@ -6,9 +6,14 @@
 #include <openssl/evp.h>
 #include <openssl/sha.h>
 #include <openssl/rand.h>
+#include <openssl/x509v3.h>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <memory>
+#include <string>
+#include <thread>
 #include <map>
 #include <mutex>
 #include <cstdlib>
@@ -16,6 +21,7 @@
 #include <cstring>
 
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -180,6 +186,10 @@ namespace DGS
     // and their own to write to it. `client_world_e2e` runs its whole exchange that way and its
     // counter-proof forgets the keys mid-run to show the client goes deaf without them.
     static const size_t UDP_SESSION = 4, UDP_NONCE = 12, UDP_TAG = 16;
+    // The session of the last datagram this THREAD opened (see `udpLastSession`). Thread-local because
+    // a node may open datagrams on several threads; each reads its own right after its own receive.
+    static thread_local uint32_t t_lastSession = 0;
+    static thread_local bool     t_lastSealed  = false;
     static const size_t UDP_OVERHEAD = UDP_SESSION + UDP_NONCE + UDP_TAG;
 
     // ── Keys handed out at runtime ──────────────────────────────────────────────────────────────
@@ -330,11 +340,19 @@ namespace DGS
     }
 
     /// session || nonce || ciphertext || tag. @return the sealed length, or 0 on failure.
+    static size_t udpSealWith(uint32_t session, const uint8_t key[32], const uint8_t* in, size_t n,
+                              uint8_t* out, size_t outCap);
     static size_t udpSeal(const uint8_t* in, size_t n, uint8_t* out, size_t outCap)
     {
         const uint32_t session = udpOutSession();
         uint8_t key[32];
         if (!udpKeyFor(session, key)) return 0;
+        return udpSealWith(session, key, in, n, out, outCap);
+    }
+
+    static size_t udpSealWith(uint32_t session, const uint8_t key[32], const uint8_t* in, size_t n,
+                              uint8_t* out, size_t outCap)
+    {
         if (outCap < n + UDP_OVERHEAD) return 0;
 
         std::memcpy(out, &session, UDP_SESSION);
@@ -399,7 +417,35 @@ namespace DGS
         if (!ok) return 0;
         const size_t total = (size_t)len + (size_t)fin;
         std::memcpy(buf, plain.data(), total);
+        t_lastSession = session;   // authenticated: whoever sealed this HOLDS that session's key
+        t_lastSealed  = true;
         return total;
+    }
+
+    uint32_t udpLastSession() { return t_lastSealed ? t_lastSession : 0; }
+
+    bool udpSessionKeyFromMaster(uint32_t session, uint8_t out[32])
+    {
+        uint8_t master[32];
+        if (session == 0 || !keyFromPassphrase("DGS_UDP_MASTER", master)) return false;
+        unsigned int len = 0;
+        HMAC(EVP_sha256(), master, 32, (const unsigned char*)&session, sizeof(session), out, &len);
+        return len == 32;
+    }
+
+    bool sealForUdpAs(uint32_t session, const uint8_t key[32], const uint8_t* data, size_t size,
+                      std::vector<uint8_t>& out)
+    {
+        out.resize(size + UDP_OVERHEAD);
+        const size_t n = udpSealWith(session, key, data, size, out.data(), out.size());
+        out.resize(n);
+        return n != 0;
+    }
+    bool     udpLastWasSealed() { return t_lastSealed; }
+    bool     udpSessionsEnforced()
+    {
+        uint8_t k[32];
+        return keyFromPassphrase("DGS_UDP_MASTER", k);
     }
 
     bool UDPSocket::send(const std::string& address, int port, const uint8_t* data, size_t size)
@@ -447,6 +493,44 @@ namespace DGS
         return sent == (ssize_t)size;
     }
 
+    size_t UDPSocket::sendRawBatch(const std::string& address, int port,
+                                   const std::vector<std::pair<const uint8_t*, size_t>>& frames)
+    {
+        if (frames.empty()) return 0;
+        SocketAddrType destAddr{};
+#ifdef HARUKA_IPV6
+        destAddr.sin6_family = AF_FAMILY;
+        destAddr.sin6_port = htons(port);
+#else
+        destAddr.sin_family = AF_FAMILY;
+        destAddr.sin_port = htons(port);
+#endif
+        if (!resolveDest(address, destAddr)) return 0;
+        size_t sent = 0;
+        constexpr size_t kBatch = 64;
+        mmsghdr msgs[kBatch];
+        iovec   iov[kBatch];
+        for (size_t base = 0; base < frames.size(); base += kBatch)
+        {
+            const size_t n = std::min(kBatch, frames.size() - base);
+            for (size_t i = 0; i < n; ++i)
+            {
+                iov[i].iov_base = const_cast<uint8_t*>(frames[base + i].first);
+                iov[i].iov_len  = frames[base + i].second;
+                std::memset(&msgs[i], 0, sizeof(mmsghdr));
+                msgs[i].msg_hdr.msg_name    = &destAddr;
+                msgs[i].msg_hdr.msg_namelen = sizeof(destAddr);
+                msgs[i].msg_hdr.msg_iov     = &iov[i];
+                msgs[i].msg_hdr.msg_iovlen  = 1;
+            }
+            const int r = sendmmsg(socketFD, msgs, (unsigned)n, 0);
+            if (r <= 0) break;
+            sent += (size_t)r;
+            if ((size_t)r < n) break;   // the kernel took fewer (buffer full): the rest is dropped, like UDP
+        }
+        return sent;
+    }
+
     bool udpCryptoEnabled() { return udpEnabled(); }
 
     size_t udpWireSize(size_t size) { return udpEnabled() ? size + UDP_OVERHEAD : size; }
@@ -463,6 +547,7 @@ namespace DGS
 
     int UDPSocket::receive(uint8_t* buffer, size_t size, std::string& outAddress, int& outPort)
     {
+        t_lastSealed = false; t_lastSession = 0;   // until this datagram opens, it proves nothing
         SocketAddrType fromAddr{};
         socklen_t fromLen = sizeof(fromAddr);
 
@@ -732,30 +817,120 @@ namespace DGS
         return err == SSL_ERROR_SYSCALL && reason == 0;
     }
 
+    /// The connector's half of WHO it is talking to.
+    ///
+    /// Verifying the chain only answers "did our CA sign this?". With one certificate per node that is
+    /// not enough: the zone's own certificate is signed by the same CA, so without a name check a
+    /// compromised zone could answer as the head, the validator or persistence and every connector
+    /// would accept it. The certificate must carry the name (or IP) the caller DIALLED in its SAN.
+    /// `tools/tls/make_certs.sh` and the cert-manager `Certificate`s (k8s/tls/) issue them that way.
+    static bool tlsExpectPeer(SSL* ssl, const std::string& address)
+    {
+        in_addr a4{};
+        in6_addr a6{};
+        if (inet_pton(AF_INET, address.c_str(), &a4) == 1 || inet_pton(AF_INET6, address.c_str(), &a6) == 1)
+            return X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), address.c_str()) == 1;
+
+        SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+        return SSL_set_tlsext_host_name(ssl, address.c_str()) == 1 &&   // SNI, for a proxy in front
+               X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), address.c_str(), 0) == 1;
+    }
+
     bool TCPSocket::tlsEnabled() const { return m_ctx != nullptr; }
 
+    static const char* tlsEnvOr(const char* a, const char* b) { const char* v = tlsEnv(a); return v ? v : tlsEnv(b); }
+
+    /// Does this socket, in this role, have what it needs for TLS?
+    bool TCPSocket::tlsWanted(bool server) const
+    {
+        if (!m_playerFacing) return tlsConfigured();
+        if (server) return tlsEnvOr("DGS_PLAYER_TLS_CERT", "DGS_TLS_CERT") && tlsEnvOr("DGS_PLAYER_TLS_KEY", "DGS_TLS_KEY");
+        return tlsEnvOr("DGS_PLAYER_TLS_CA", "DGS_TLS_CA") != nullptr;
+    }
+
+    /// When were these certificate, key and CA files last changed? 0 if any cannot be read.
+    static long long tlsFilesStamp(const std::string (&files)[3])
+    {
+        long long sum = 0;
+        for (const auto& f : files)
+        {
+            if (f.empty()) continue;   // a player-facing context uses only cert+key, or only the CA
+            struct stat st{};
+            if (::stat(f.c_str(), &st) != 0) return 0;
+            sum += (long long)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+        }
+        return sum;
+    }
+
+    /// Builds (or REBUILDS) the TLS context.
+    ///
+    /// ⚠️ ROTATION. Certificates are short-lived on purpose (90 days from make_certs.sh, hours from
+    /// cert-manager in k8s/tls/), and a listener lives as long as its node. The context used to be
+    /// built ONCE, so a node kept presenting the certificate it started with until it EXPIRED, and from
+    /// then on every new handshake failed — while cert-manager had renewed the files hours before. The
+    /// files are now re-checked on every `accept`/`connect` (three `stat`s), and a change rebuilds the
+    /// context. A half-rotated pair (new cert, old key) does not load and the old context is kept.
+    /// Connections already established are unaffected: a TLS session does not need the certificate
+    /// after its handshake, and each `SSL` holds its own reference to the context it came from.
     bool TCPSocket::ensureContext(bool server)
     {
-        if (m_ctx) return true;
-        if (!tlsConfigured()) return false;
+        // The PATHS are read from the environment once, when the context is first built, and a reload
+        // re-reads THOSE files. Re-reading the environment instead would let a listener pick up a
+        // different identity mid-life if anything in the process changed DGS_TLS_* — which is exactly
+        // what `tls_test` does, with client and server in one process (it caught that).
+        if (!m_ctx)
+        {
+            if (!tlsWanted(server)) return false;
+            if (!m_playerFacing) {
+                m_tlsFiles[0] = tlsEnv("DGS_TLS_CERT");
+                m_tlsFiles[1] = tlsEnv("DGS_TLS_KEY");
+                m_tlsFiles[2] = tlsEnv("DGS_TLS_CA");
+            } else if (server) {   // presents its identity, asks for none
+                m_tlsFiles[0] = tlsEnvOr("DGS_PLAYER_TLS_CERT", "DGS_TLS_CERT");
+                m_tlsFiles[1] = tlsEnvOr("DGS_PLAYER_TLS_KEY", "DGS_TLS_KEY");
+                m_tlsFiles[2].clear();
+            } else {               // presents nothing, verifies the server
+                m_tlsFiles[0].clear(); m_tlsFiles[1].clear();
+                m_tlsFiles[2] = tlsEnvOr("DGS_PLAYER_TLS_CA", "DGS_TLS_CA");
+            }
+        }
+        const long long stamp = tlsFilesStamp(m_tlsFiles);
+        if (m_ctx && (stamp == m_ctxStamp || stamp == 0)) return true;   // unchanged, or mid-swap
         tlsInitOnce();
 
         SSL_CTX* ctx = SSL_CTX_new(server ? TLS_server_method() : TLS_client_method());
         if (!ctx) { tlsReport("context"); return false; }
-        SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+        // TLS 1.3 ONLY. Every peer is this code (nodes and `DGS::Client`), so there is nothing older to
+        // stay compatible with, and 1.2 was what let the CBC/SHA-1 suites through: `testssl.sh`
+        // against a node with the 1.2 floor listed them. 1.3 has only AEAD suites and always forward
+        // secrecy, so there is no cipher list to get wrong.
+        SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
 
-        if (SSL_CTX_use_certificate_chain_file(ctx, tlsEnv("DGS_TLS_CERT")) != 1 ||
-            SSL_CTX_use_PrivateKey_file(ctx, tlsEnv("DGS_TLS_KEY"), SSL_FILETYPE_PEM) != 1 ||
-            SSL_CTX_load_verify_locations(ctx, tlsEnv("DGS_TLS_CA"), nullptr) != 1)
+        const bool haveId = !m_tlsFiles[0].empty(), haveCa = !m_tlsFiles[2].empty();
+        if ((haveId && (SSL_CTX_use_certificate_chain_file(ctx, m_tlsFiles[0].c_str()) != 1 ||
+                        SSL_CTX_use_PrivateKey_file(ctx, m_tlsFiles[1].c_str(), SSL_FILETYPE_PEM) != 1 ||
+                        SSL_CTX_check_private_key(ctx) != 1)) ||
+            (haveCa && SSL_CTX_load_verify_locations(ctx, m_tlsFiles[2].c_str(), nullptr) != 1))
         {
-            tlsReport("certificates");
+            tlsReport(m_ctx ? "certificates (reload; keeping the previous ones)" : "certificates");
             SSL_CTX_free(ctx);
-            return false;
+            return m_ctx != nullptr;
         }
         // MUTUAL. A server that encrypts but accepts any client has swapped one open door for a
         // private one; both ends present a certificate and both are checked against the same CA.
-        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+        // PLAYER-FACING listener: verifies NOBODY (a player has no certificate; it logs in at the API),
+        // and that is the only context where the peer goes unverified. A player-facing connector still
+        // verifies the server — encryption with an unverified server is encryption with whoever answers.
+        if (m_playerFacing && server) SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, nullptr);
+        else if (m_playerFacing)      SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+        else SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+        if (m_ctx)
+        {
+            std::cout << "[TCPSocket] TLS certificates changed on disk -> reloaded" << std::endl;
+            SSL_CTX_free((SSL_CTX*)m_ctx);   // live `SSL`s keep their own reference
+        }
         m_ctx = ctx;
+        m_ctxStamp = stamp;
         return true;
     }
 
@@ -825,7 +1000,9 @@ namespace DGS
     TCPSocket::TCPSocket(TCPSocket&& other) noexcept : socketFD(other.socketFD)
     {
         other.socketFD = -1;
-        m_ctx = other.m_ctx; other.m_ctx = nullptr;
+        m_ctx = other.m_ctx; other.m_ctx = nullptr; m_ctxStamp = other.m_ctxStamp;
+        for (int i = 0; i < 3; ++i) m_tlsFiles[i] = std::move(other.m_tlsFiles[i]);
+        m_playerFacing = other.m_playerFacing;
         // The mutexes are NOT moved (they cannot be): the moved-to object gets fresh ones. A move is
         // only ever done on a socket nobody else is using — `zone_node` reassigns its head link while
         // reconnecting — so there is nothing to hand over.
@@ -842,7 +1019,9 @@ namespace DGS
             if (socketFD >= 0) close(socketFD);
             socketFD = other.socketFD;
             other.socketFD = -1;
-            m_ctx = other.m_ctx; other.m_ctx = nullptr;
+            m_ctx = other.m_ctx; other.m_ctx = nullptr; m_ctxStamp = other.m_ctxStamp;
+        for (int i = 0; i < 3; ++i) m_tlsFiles[i] = std::move(other.m_tlsFiles[i]);
+            m_playerFacing = other.m_playerFacing;
             m_conn = std::move(other.m_conn); other.m_conn.clear();
         }
         return *this;
@@ -879,7 +1058,7 @@ namespace DGS
             return false;
         }
 
-        if (tlsConfigured() && !ensureContext(/*server*/ true))
+        if (tlsWanted(/*server*/ true) && !ensureContext(/*server*/ true))
         {
             std::cerr << "[TCPSocket] TLS is configured but the certificates could not be loaded"
                       << std::endl;
@@ -900,6 +1079,7 @@ namespace DGS
 
         if (m_ctx)
         {
+            ensureContext(/*server*/ true);   // picks up a rotated certificate (see ensureContext)
             SSL* ssl = SSL_new((SSL_CTX*)m_ctx);
             if (!ssl || SSL_set_fd(ssl, clientFD) != 1 ||
                 !tlsHandshake(ssl, clientFD, /*server*/ true, 0))
@@ -918,6 +1098,67 @@ namespace DGS
             c->ssl = ssl;
         }
         return clientFD;
+    }
+
+    int TCPSocket::acceptRaw()
+    {
+        SocketAddrType clientAddr;
+        socklen_t addrLen = sizeof(clientAddr);
+        const int fd = ::accept(socketFD, (struct sockaddr*)&clientAddr, &addrLen);
+        if (fd >= 0) setNoDelay(fd);
+        return fd;
+    }
+
+    bool TCPSocket::handshakeAccepted(int fd, int timeoutMs)
+    {
+        SSL* ssl = nullptr;
+        {
+            // Several handshake workers run at once, and `ensureContext` may REBUILD the context on a
+            // certificate rotation: building it and taking an `SSL` from it are one critical section.
+            std::lock_guard<std::mutex> g(m_ctxMtx);
+            if (!m_ctx) return true;                 // plain TCP: nothing to negotiate
+            ensureContext(/*server*/ true);
+            ssl = SSL_new((SSL_CTX*)m_ctx);          // holds its own reference to the context
+        }
+        if (!ssl || SSL_set_fd(ssl, fd) != 1)
+        {
+            if (ssl) SSL_free(ssl);
+            return false;
+        }
+        // The handshake runs OUTSIDE the lock, bounded: a silent peer costs this worker the deadline.
+        if (!tlsHandshake(ssl, fd, /*server*/ true, timeoutMs > 0 ? timeoutMs : 2000))
+        {
+            tlsReport("handshake (player accept)");
+            SSL_free(ssl);
+            return false;
+        }
+        Conn* c = (Conn*)linkFor(fd, /*create*/ true);
+        if (c->ssl) SSL_free(c->ssl);
+        c->ssl = ssl;
+        return true;
+    }
+
+    void* TCPSocket::releaseConn(int fd)
+    {
+        std::lock_guard<std::mutex> g(m_connMtx);
+        auto it = m_conn.find(fd);
+        if (it == m_conn.end()) return nullptr;
+        void* c = it->second;
+        m_conn.erase(it);
+        return c;
+    }
+
+    void TCPSocket::adoptConn(int fd, void* conn)
+    {
+        if (!conn) return;
+        void* old = nullptr;
+        {
+            std::lock_guard<std::mutex> g(m_connMtx);
+            auto& slot = m_conn[fd];
+            old = slot;
+            slot = conn;
+        }
+        if (old && old != conn) freeConn(old);   // a stale entry for a reused descriptor number
     }
 
     /// A bounded `::connect`. Returns 0 on success, -1 on failure or deadline expiry.
@@ -953,6 +1194,128 @@ namespace DGS
         return result;
     }
 
+    // ── NAME RESOLUTION WITH A DEADLINE ────────────────────────────────────────────────────────────
+    //
+    // ⚠️ `connect(host, port, timeoutMs)` PROMISED A BOUNDED CALL AND ONLY BOUNDED HALF OF IT. The TCP
+    // connect had a deadline; the `getaddrinfo` before it did not, and resolving a name can take as long
+    // as the resolver likes. Measured on a dev machine: `getaddrinfo("validador")` (a k8s service name,
+    // unknown outside the cluster) took 8 s — and the zone resolves validador/social/persistence INSIDE
+    // its tick, so it did not tick ONCE in 8 s (seen with the /metrics tick counter while testing the
+    // engine's --debug-client). The same freeze as "zone tick froze on head outage", through the door
+    // nobody was watching: a slow DNS, which in a real cluster is a CoreDNS pod restarting.
+    //
+    // Now the lookup runs on its own thread and fills a cache; the caller waits at most what is LEFT of
+    // its deadline. A slow name fails THIS attempt in time (the caller already retries with backoff),
+    // and the lookup keeps going, so the next attempt finds it resolved. Numeric addresses never touch
+    // the resolver. `timeoutMs <= 0` (an unbounded caller) keeps the old blocking behaviour.
+    namespace
+    {
+        struct ResolvedAddr
+        {
+            int family = 0, socktype = 0, protocol = 0;
+            sockaddr_storage addr{};
+            socklen_t len = 0;
+        };
+        struct ResolveEntry
+        {
+            std::mutex mtx;
+            std::condition_variable cv;
+            bool pending = false;
+            int  rc = 0;
+            std::vector<ResolvedAddr> addrs;
+            std::chrono::steady_clock::time_point expires{};
+        };
+        // Leaked on purpose: a lookup thread that is still running at exit must not touch a destroyed
+        // static (detached threads outlive static destruction).
+        std::mutex& resolveMapMtx() { static auto* m = new std::mutex; return *m; }
+        std::map<std::string, std::shared_ptr<ResolveEntry>>& resolveMap()
+        {
+            static auto* m = new std::map<std::string, std::shared_ptr<ResolveEntry>>;
+            return *m;
+        }
+
+        std::vector<ResolvedAddr> copyAddrs(addrinfo* res)
+        {
+            std::vector<ResolvedAddr> out;
+            for (addrinfo* a = res; a; a = a->ai_next)
+            {
+                if (a->ai_addrlen > sizeof(sockaddr_storage)) continue;
+                ResolvedAddr r;
+                r.family = a->ai_family; r.socktype = a->ai_socktype; r.protocol = a->ai_protocol;
+                std::memcpy(&r.addr, a->ai_addr, a->ai_addrlen);
+                r.len = (socklen_t)a->ai_addrlen;
+                out.push_back(r);
+            }
+            return out;
+        }
+
+        /// @return 0 and `out` filled, or a gai error code (EAI_AGAIN when the deadline ran out first).
+        int resolveWithDeadline(const std::string& host, int port, int timeoutMs, std::vector<ResolvedAddr>& out)
+        {
+            addrinfo hints{}, *res = nullptr;
+            hints.ai_family   = AF_UNSPEC;
+            hints.ai_socktype = SOCK_STREAM;
+            const std::string service = std::to_string(port);
+
+            // A literal address: no resolver involved, nothing to wait for.
+            hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
+            if (getaddrinfo(host.c_str(), service.c_str(), &hints, &res) == 0 && res)
+            {
+                out = copyAddrs(res);
+                freeaddrinfo(res);
+                return out.empty() ? EAI_NONAME : 0;
+            }
+            hints.ai_flags = 0;
+
+            if (timeoutMs <= 0)   // unbounded caller: the old blocking path
+            {
+                const int rc = getaddrinfo(host.c_str(), service.c_str(), &hints, &res);
+                if (rc != 0 || !res) return rc ? rc : EAI_NONAME;
+                out = copyAddrs(res);
+                freeaddrinfo(res);
+                return out.empty() ? EAI_NONAME : 0;
+            }
+
+            const std::string key = host + ":" + service;
+            std::shared_ptr<ResolveEntry> e;
+            {
+                std::lock_guard<std::mutex> g(resolveMapMtx());
+                auto& slot = resolveMap()[key];
+                if (!slot) slot = std::make_shared<ResolveEntry>();
+                e = slot;
+            }
+            std::unique_lock<std::mutex> lk(e->mtx);
+            const auto now = std::chrono::steady_clock::now();
+            if (!e->pending && now >= e->expires)
+            {
+                // Start (or restart, after expiry) the lookup on its own thread.
+                e->pending = true;
+                std::thread([e, host, service] {
+                    addrinfo h{}, *r = nullptr;
+                    h.ai_family = AF_UNSPEC; h.ai_socktype = SOCK_STREAM;
+                    const int rc = getaddrinfo(host.c_str(), service.c_str(), &h, &r);
+                    std::vector<ResolvedAddr> v;
+                    if (rc == 0 && r) { v = copyAddrs(r); freeaddrinfo(r); }
+                    std::lock_guard<std::mutex> g(e->mtx);
+                    e->rc = (rc == 0 && v.empty()) ? EAI_NONAME : rc;
+                    e->addrs = std::move(v);
+                    e->pending = false;
+                    // Good answers live 30 s (a rescheduled pod gets a new IP); failures 5 s, so a name
+                    // that appears later (a node starting) is picked up soon without hammering DNS.
+                    e->expires = std::chrono::steady_clock::now() +
+                                 std::chrono::seconds(e->rc == 0 ? 30 : 5);
+                    e->cv.notify_all();
+                }).detach();
+            }
+            if (e->pending)
+                e->cv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] { return !e->pending; });
+            if (e->pending) return EAI_AGAIN;   // still resolving: this attempt fails IN TIME
+            if (e->rc != 0) return e->rc;
+            out = e->addrs;
+            return 0;
+        }
+    }
+
     bool TCPSocket::connect(const std::string& address, int port, int timeoutMs)
     {
         // ⚠️ AF_UNSPEC, NOT `AF_FAMILY`. With `HARUKA_IPV6` — which is ON by default — this asked for
@@ -964,24 +1327,33 @@ namespace DGS
         //
         // Resolved without pinning a family, trying each candidate by creating the socket with THAT
         // candidate's family. The constructor's socket has a fixed family, so it cannot serve both.
-        addrinfo hints{}, *res = nullptr;
-        hints.ai_family   = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
+        const auto t0 = std::chrono::steady_clock::now();
+        // What is left of the caller's deadline: resolution, TCP connect and TLS share ONE budget.
+        auto remaining = [&]() -> int {
+            if (timeoutMs <= 0) return timeoutMs;
+            const int spent = (int)std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            return std::max(1, timeoutMs - spent);
+        };
 
-        const int rc = getaddrinfo(address.c_str(), std::to_string(port).c_str(), &hints, &res);
-        if (rc != 0 || !res)
+        std::vector<ResolvedAddr> addrs;
+        const int rc = resolveWithDeadline(address, port, timeoutMs, addrs);
+        if (rc != 0)
         {
-            std::cerr << "[TCPSocket] Could not resolve: " << address
-                      << " (" << gai_strerror(rc) << ")" << std::endl;
+            std::cerr << "[TCPSocket] Could not resolve: " << address << " ("
+                      << (rc == EAI_AGAIN ? "still resolving after the deadline; retry later" : gai_strerror(rc))
+                      << ")" << std::endl;
             return false;
         }
 
         bool ok = false;
-        for (addrinfo* a = res; a && !ok; a = a->ai_next)
+        for (const ResolvedAddr& ra : addrs)
         {
-            const int fd = ::socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+            if (ok) break;
+            const ResolvedAddr* a = &ra;
+            const int fd = ::socket(a->family, a->socktype, a->protocol);
             if (fd < 0) continue;
-            if (connectWithDeadline(fd, a->ai_addr, a->ai_addrlen, timeoutMs) == 0)
+            if (connectWithDeadline(fd, (const sockaddr*)&a->addr, a->len, remaining()) == 0)
             {
                 // `socketFD != fd` is not paranoia: if the object was carrying an already-closed
                 // descriptor, the system may have reassigned THAT VERY NUMBER to the freshly created
@@ -993,7 +1365,7 @@ namespace DGS
                 setNoDelay(fd);
                 ok = true;
 
-                if (tlsConfigured())
+                if (tlsWanted(/*server*/ false))
                 {
                     if (!ensureContext(/*server*/ false)) { ok = false; }
                     else
@@ -1001,8 +1373,8 @@ namespace DGS
                         SSL* ssl = SSL_new((SSL_CTX*)m_ctx);
                         // The caller's deadline covers the WHOLE connect, TLS included: it asked for a
                         // bounded call, not for a bounded first half of one.
-                        if (!ssl || SSL_set_fd(ssl, fd) != 1 ||
-                            !tlsHandshake(ssl, fd, /*server*/ false, timeoutMs))
+                        if (!ssl || SSL_set_fd(ssl, fd) != 1 || !tlsExpectPeer(ssl, address) ||
+                            !tlsHandshake(ssl, fd, /*server*/ false, remaining()))
                         {
                             tlsReport("handshake (connect)");
                             if (ssl) SSL_free(ssl);
@@ -1021,7 +1393,6 @@ namespace DGS
             else close(fd);
         }
         if (!ok) std::cerr << "[TCPSocket] connect failed to " << address << ":" << port << std::endl;
-        freeaddrinfo(res);
         return ok;
     }
 
@@ -1182,6 +1553,29 @@ namespace DGS
             return tlsIsClosed(err, reason) ? 0 : -1;
         }
         return (ssize_t)got;
+    }
+
+    int TCPSocket::receiveSome(int fd, uint8_t* buffer, size_t size)
+    {
+        Conn* c = (Conn*)linkFor(fd, /*create*/ false);
+        SSL* const ssl = c ? c->ssl : nullptr;
+        if (!ssl)
+        {
+            const ssize_t r = ::recv(fd, buffer, size, MSG_DONTWAIT);
+            if (r > 0) return (int)r;
+            if (r == 0) return 0;
+            return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? -1 : 0;
+        }
+        // The descriptor is non-blocking after the handshake, so SSL_read returns at once.
+        std::lock_guard<std::mutex> g(c->io);
+        const int k = SSL_read(ssl, buffer, (int)size);
+        if (k > 0) return k;
+        const int err = SSL_get_error(ssl, k);
+        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) return -1;
+        // Anything else — an orderly close, a peer that died, a broken record — ends the connection:
+        // after a TLS error the record layer cannot be trusted to carry the next frame.
+        ERR_clear_error();
+        return 0;
     }
 
     int TCPSocket::receive(int fd, uint8_t* buffer, size_t size)

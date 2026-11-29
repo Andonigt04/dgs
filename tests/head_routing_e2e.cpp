@@ -38,7 +38,7 @@ static void check(bool ok, const char* msg)
     std::fflush(stdout);
 }
 
-static const int kPort = 42424;   // hardcoded in the head
+static const int kPort = 24424;   // hardcoded in the head
 
 static void registerZone(DGS::TCPSocket& s, int32_t xMin, int32_t xMax)
 {

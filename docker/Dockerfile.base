@@ -2,7 +2,9 @@ FROM ubuntu:22.04 AS dgs-base
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y \
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    python3 \
     build-essential \
     cmake \
     git \
@@ -23,3 +25,8 @@ RUN curl -L https://github.com/mongodb/mongo-cxx-driver/releases/download/r4.0.0
 
 WORKDIR /app
 COPY . .
+
+# Build as an unprivileged user (Trivy DS-0002). Only the BUILDER stages derive from this image; the
+# runtime images have their own `USER 10001` (see each Dockerfile).
+RUN useradd -m -u 10002 builder && chown -R builder /app
+USER builder

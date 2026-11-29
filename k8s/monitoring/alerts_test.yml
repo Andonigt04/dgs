@@ -1,0 +1,59 @@
+# promtool unit tests for the alerts in prometheus.yaml (tools/ci/prom_check.sh runs them).
+# Each alert that matters is tested firing AND not firing — an alert that never fires passes every
+# "it does not fire" test.
+rule_files:
+  - dgs-alerts.yml
+evaluation_interval: 15s
+tests:
+  # Anti-cheat fail-open: fires after 2 min at state 0, not on a blip, not at state 1.
+  - interval: 15s
+    input_series:
+      - series: 'dgs_zone_validator_state{pod="zone-a"}'
+        values: '0x20'
+      - series: 'dgs_zone_validator_state{pod="zone-b"}'
+        values: '1x20'
+      - series: 'dgs_zone_validator_state{pod="zone-c"}'
+        values: '1 0 0 1x17'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: DGSAntiCheatFailOpen
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: DGSAntiCheatFailOpen
+        exp_alerts:
+          - exp_labels: { severity: critical, pod: zone-a }
+            exp_annotations:
+              summary: "zone-a has no validator (anti-cheat fail-open, S1 only)"
+  # Module crashed: fires at once.
+  - interval: 15s
+    input_series:
+      - series: 'dgs_module_crashed{pod="validador-x"}'
+        values: '0 0 1 1'
+    alert_rule_test:
+      - eval_time: 15s
+        alertname: DGSRulesModuleCrashed
+        exp_alerts: []
+      - eval_time: 30s
+        alertname: DGSRulesModuleCrashed
+        exp_alerts:
+          - exp_labels: { severity: critical, pod: validador-x }
+            exp_annotations:
+              summary: "validador-x: the rules module crashed and was suspended"
+  # Tick over budget: 5 % of ticks overrun → fires; 0,5 % → does not.
+  - interval: 15s
+    input_series:
+      - series: 'dgs_zone_tick_ms_count{pod="hot"}'
+        values: '0+900x40'
+      - series: 'dgs_zone_tick_overrun_total{pod="hot"}'
+        values: '0+45x40'
+      - series: 'dgs_zone_tick_ms_count{pod="fine"}'
+        values: '0+900x40'
+      - series: 'dgs_zone_tick_overrun_total{pod="fine"}'
+        values: '0+4x40'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: DGSZoneTickOverBudget
+        exp_alerts:
+          - exp_labels: { severity: warning, pod: hot }
+            exp_annotations:
+              summary: "hot: >1 % of ticks over budget"

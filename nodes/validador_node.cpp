@@ -1,4 +1,7 @@
+#include "include/dgs/metrics.h"
 #include "include/dgs/network.h"
+#include "include/dgs/world_clock.h"
+#include "include/dgs/event_loop.h"
 #include "include/dgs/packet.h"
 #include "include/dgs/auth.h"
 #include "include/dgs/types.h"
@@ -41,6 +44,7 @@ static uint64_t nowMs()
 // without touching this node. With no module the historical `validate()` is used as a fallback.
 static const DGS::GameModule* g_module = nullptr;   // null → generic fallback
 static DGS::WorldQuery        g_wq{};               // read-only world state for the module
+static DGS::WorldClockFollower g_world;              // world time for g_wq (world_node)
 static DGS::ZoneHandle        g_zone = nullptr;     // v4: zone created by the module (authoritative state)
 
 // ------------------------------------------------------------------------------------------------
@@ -83,11 +87,18 @@ static void installCrashGuard()
     sigaction(SIGILL,  &sa, nullptr);
 }
 
+// The world time the module judges with (see WorldQuery), refreshed before every call.
+static void refreshWorldTime()
+{
+    DGS::fillWorldQuery(g_wq, g_world, "Validator");
+}
+
 // Calls g_module->validateMove under the crash guard. Returns true = legal movement.
 static bool moduleValidateMove(const DGS::MoveSample* s)
 {
     if (sigsetjmp(g_sigJmp, 1) == 0)
     {
+        refreshWorldTime();
         g_inModule = 1;
         int r = g_module->validateMove(g_zone, s, &g_wq);
         g_inModule = 0;
@@ -145,6 +156,7 @@ static bool validateActionRequest(const DGS::ValidateRequest& r)
         return false;   // fail-closed: no verdict → reject (guild bank, loot, trade)
 
     // Opaque action blob (ActionHeader + the game's payload) carried in data[].
+    refreshWorldTime();
     return g_module->validateAction(g_zone, (uint32_t)r.entityUuid,
                                     r.entity.data, r.entity.dataSize, &g_wq) == 1;
 }
@@ -168,9 +180,9 @@ static bool validateMoveDGS(const DGS::EntityTransfer& e, const LastKnown& last,
 }
 
 // Loads the project's module (GAME_MODULE_SO, default "libharuka_rules.so") and prepares the
-// WorldQuery. The planet (for anti-noclip) is only enabled if the operator provisions it through the
-// environment — while the head server does not propagate it, g_wq.planetRadius = 0 and the module
-// validates SPEED ONLY (like the fallback). chunkSize does always arrive in the initial Command.
+// WorldQuery. The planet (for anti-noclip) comes from world_node's PKT_WORLD_INFO (`fillWorldQuery`,
+// before every call); the environment below is only a stand-in for runs without a world node. With
+// neither, g_wq.planetRadius = 0 and the module validates SPEED ONLY (like the fallback).
 static void loadGameModule(float csX, float csY, float csZ)
 {
     g_wq = DGS::WorldQuery{};
@@ -178,12 +190,12 @@ static void loadGameModule(float csX, float csY, float csZ)
     // OPTIONAL planet from the environment (local anti-noclip testing). Needs GLOBAL position in metres.
     if (const char* r = std::getenv("GAME_PLANET_RADIUS")) {
         g_wq.planetRadius    = std::atof(r);
-        g_wq.seed            = (uint32_t)std::atol(std::getenv("GAME_SEED")            ? std::getenv("GAME_SEED")            : "0");
-        g_wq.reliefStrength  = (float)   std::atof(std::getenv("GAME_RELIEF")          ? std::getenv("GAME_RELIEF")          : "1.0");
-        g_wq.profile         = (int32_t) std::atol(std::getenv("GAME_PROFILE")         ? std::getenv("GAME_PROFILE")         : "0");
+        g_wq.seed            = (uint32_t)std::atol(DGS::envOr("GAME_SEED", "0"));
+        g_wq.reliefStrength  = (float)   std::atof(DGS::envOr("GAME_RELIEF", "1.0"));
+        g_wq.profile         = (int32_t) std::atol(DGS::envOr("GAME_PROFILE", "0"));
     }
 
-    const char* so = std::getenv("GAME_MODULE_SO") ? std::getenv("GAME_MODULE_SO") : "libharuka_rules.so";
+    const char* so = DGS::envOr("GAME_MODULE_SO", "libharuka_rules.so");
     void* h = dlopen(so, RTLD_NOW);
     if (!h) { std::cout << "[Validator] no rules module (" << so << "): " << dlerror()
                         << " -> fallback generico" << std::endl; return; }
@@ -232,22 +244,28 @@ int main()
     // 6 s; ordinary parent -> exit 141 (128 + SIGPIPE) within seconds of the head closing.
     // A closed peer is an ordinary event: `send` returns EPIPE and the reconnect paths handle it.
     std::signal(SIGPIPE, SIG_IGN);
+    DGS::Metrics::init("validator");
+    auto& mMoveOk   = DGS::Metrics::Registry::get().counter("dgs_validator_move_accepted_total", "Movement claims judged legal");
+    auto& mMoveBad  = DGS::Metrics::Registry::get().counter("dgs_validator_move_rejected_total", "Movement claims judged cheating");
+    auto& mActOk    = DGS::Metrics::Registry::get().counter("dgs_validator_action_accepted_total", "Actions admitted");
+    auto& mActBad   = DGS::Metrics::Registry::get().counter("dgs_validator_action_rejected_total", "Actions rejected (incl. fail-closed)");
+    auto& mModCrash = DGS::Metrics::Registry::get().gauge("dgs_module_crashed", "1 once the rules module crashed (generic fallback from then on)");
+    g_world.start(DGS::envOr("WORLD_HOST", "world"), std::atoi(DGS::envOr("WORLD_PORT", "24431")), "Validator");
     DGS::UDPSocket udpSocket;
     DGS::TCPSocket tcpSocket;
     DGS::TCPSocket headServer;
     DGS::TCPSocket persistence;
 
-    int         udpPort      = std::atoi(std::getenv("VALIDADOR_UDP_PORT")  ? std::getenv("VALIDADOR_UDP_PORT")  : "42427");
-    int         tcpPort      = std::atoi(std::getenv("VALIDADOR_TCP_PORT")  ? std::getenv("VALIDADOR_TCP_PORT")  : "42428");
-    const char* headHost     = std::getenv("HEAD_SERVER_HOST")               ? std::getenv("HEAD_SERVER_HOST")               : "head-server";
-    int         headPort     = std::atoi(std::getenv("HEAD_SERVER_PORT")     ? std::getenv("HEAD_SERVER_PORT")     : "42424");
-    const char* persHost     = std::getenv("PERSISTENCE_HOST")               ? std::getenv("PERSISTENCE_HOST")               : "persistence";
-    int         persPort     = std::atoi(std::getenv("PERSISTENCE_PORT")     ? std::getenv("PERSISTENCE_PORT")     : "42429");
+    int         udpPort      = std::atoi(DGS::envOr("VALIDADOR_UDP_PORT", "24427"));
+    int         tcpPort      = std::atoi(DGS::envOr("VALIDADOR_TCP_PORT", "24428"));
+    const char* headHost     = DGS::envOr("HEAD_SERVER_HOST", "head-server");
+    int         headPort     = std::atoi(DGS::envOr("HEAD_SERVER_PORT", "24424"));
+    const char* persHost     = DGS::envOr("PERSISTENCE_HOST", "persistence");
+    int         persPort     = std::atoi(DGS::envOr("PERSISTENCE_PORT", "24429"));
 
     // Threshold for the minimum-dt discard (see the block in the UDP path). Configurable because it
     // depends on the client's cadence: it has to sit comfortably below it.
-    const uint64_t minDtMs = (uint64_t)std::atoi(std::getenv("VALIDADOR_MIN_DT_MS")
-                                                 ? std::getenv("VALIDADOR_MIN_DT_MS") : "5");
+    const uint64_t minDtMs = (uint64_t)std::atoi(DGS::envOr("VALIDADOR_MIN_DT_MS", "5"));
 
     if (!udpSocket.bind(udpPort))           { std::cerr << "[Validator] UDP error on port "  << udpPort  << std::endl; return 1; }
     if (!tcpSocket.listen(tcpPort))         { std::cerr << "[Validator] TCP error on port "  << tcpPort  << std::endl; return 1; }
@@ -283,15 +301,14 @@ int main()
     //
     // The chunk size comes from the ENVIRONMENT, like it does in every other node, and a `Command`
     // that does arrive may still override it. A node must not depend on a message nobody sends.
-    float csX = (float)std::atof(std::getenv("CHUNK_SIZE_X") ? std::getenv("CHUNK_SIZE_X") : "1.0");
-    float csY = (float)std::atof(std::getenv("CHUNK_SIZE_Y") ? std::getenv("CHUNK_SIZE_Y") : "1.0");
-    float csZ = (float)std::atof(std::getenv("CHUNK_SIZE_Z") ? std::getenv("CHUNK_SIZE_Z") : "1.0");
+    float csX = (float)std::atof(DGS::envOr("CHUNK_SIZE_X", "1.0"));
+    float csY = (float)std::atof(DGS::envOr("CHUNK_SIZE_Y", "1.0"));
+    float csZ = (float)std::atof(DGS::envOr("CHUNK_SIZE_Z", "1.0"));
 
     {
         // A bounded look for one, so the intended design still works where it is implemented, without
         // making start-up depend on it.
-        const int waitMs = std::atoi(std::getenv("VALIDATOR_COMMAND_MS")
-                                     ? std::getenv("VALIDATOR_COMMAND_MS") : "500");
+        const int waitMs = std::atoi(DGS::envOr("VALIDATOR_COMMAND_MS", "500"));
         pollfd pfd{ headServer.getSocketFD(), POLLIN, 0 };
         const bool ready = ::poll(&pfd, 1, waitMs) > 0 && (pfd.revents & POLLIN) &&
                            (!headServer.tlsEnabled() || headServer.pending(headServer.getSocketFD()));
@@ -320,7 +337,7 @@ int main()
     }
 
     std::cout << "[Validator] ChunkSize=(" << csX << ", " << csY << ", " << csZ << ") m" << std::endl;
-    std::cout << "[Validator] UDP:42427  TCP:42428  Persistence:42429" << std::endl;
+    std::cout << "[Validator] UDP:24427  TCP:24428  Persistence:24429" << std::endl;
 
     installCrashGuard();                  // crash containment for the .so (§3.5)
     loadGameModule(csX, csY, csZ);        // the project's rules (same code as the client) or fallback
@@ -345,9 +362,13 @@ int main()
     std::set<int> zoneFDs;
     std::map<uint32_t, LastKnown> lastKnown;
 
+    std::map<int, DGS::PacketFramer> framers;   // one per connection (event_loop.h)
+    std::vector<int> again;                      // TLS fds with decrypted bytes epoll cannot see
     while (true)
     {
-        int n = epoll_wait(epollFD, events, 64, -1);
+        int n = epoll_wait(epollFD, events, 64, again.empty() ? -1 : 0);
+        for (int rfd : again) { if (n < 64) { events[n].data.fd = rfd; events[n].events = EPOLLIN; ++n; } }
+        again.clear();
         for (int i = 0; i < n; i++)
         {
             int fd = events[i].data.fd;
@@ -417,82 +438,86 @@ int main()
             }
             else if (zoneFDs.count(fd))
             {
-                // An epoll wake-up is not proof of application data once TLS is on: the handshake's
-                // trailing records (a TLS 1.3 `NewSessionTicket`, say) wake it too, and the blocking
-                // read below would then wait for a message nobody sent. See `TCPSocket::pending`.
-                if (tcpSocket.tlsEnabled() && !tcpSocket.pending(fd)) continue;
+                // Non-blocking, framed per connection: see include/dgs/event_loop.h (a peer holding
+                // half a frame used to freeze this whole loop).
+                if (!DGS::drainFrames(tcpSocket, fd, framers[fd], again, "Validator", [&](DGS::Packet& p) {
 
-                uint8_t buffer[8192];
-                int bytes = tcpSocket.receive(fd, buffer, sizeof(buffer));
-                if (bytes <= 0)
+                    // NODE-ONLY PORT: only zones ask for verdicts here. Unauthenticated, anyone could ask
+                    // this node to bless a movement — or watch other people's state go past in the request.
+                    if (gate.consume(fd, p)) return;
+                    if (!gate.allows(fd)) { gate.refuse(fd, (int)p.getType()); return; }
+
+                    if (p.getType() == DGS::PKT_VALIDATE_REQ)
+                    {
+                        // P2: request-ack from the zones (ownerZone predicts, the validator arbitrates).
+                        // ⚠️ A short request used to throw straight out of `main` (std::terminate): found by
+                        // `tests/malformed_e2e.cpp`, one truncated PKT_VALIDATE_REQ killed the arbiter. A bad
+                        // packet costs that packet; the node keeps judging.
+                        DGS::ValidateRequest req{};
+                        try { req = p.unpackValidateRequest(); }
+                        catch (const std::exception& ex) {
+                            std::cerr << "[Validator] malformed PKT_VALIDATE_REQ (" << p.getSize()
+                                      << " B) from fd=" << fd << " dropped: " << ex.what() << std::endl;
+                            return;
+                        }
+                        // kind=0 movement → validateMove; kind=1 action (destroy/place/ACT_TRANSFER) →
+                        // validateAction, FAIL-CLOSED (P7 §2.3/§3.7): with no verdict from the module it is
+                        // rejected.
+                        bool ok = (req.kind == 0) ? validateMoveRequest(req, csX, csY, csZ)
+                                                  : validateActionRequest(req);
+
+                        DGS::ValidateAck ack{};
+                        ack.requestId = req.requestId;
+                        ack.verdict   = ok ? 1 : 0;
+                        if (req.kind == 0) (ok ? mMoveOk : mMoveBad).inc(); else (ok ? mActOk : mActBad).inc();
+                        mModCrash.set(g_moduleSuspicious.load() ? 1 : 0);
+                        // weight: intensity of the suspicion (only when it is a violation)
+                        ack.weight    = ok ? 0 : 1;
+                        if (!ok)
+                        {
+                            std::cout << "[Validator] VIOLATION detected (REQ) uuid=" << req.entityUuid
+                                      << " zone=" << req.ownerZone << " kind=" << (int)req.kind << std::endl;
+                        }
+                        DGS::Packet ackPacket;
+                        ackPacket.pack(ack);
+                        tcpSocket.send(fd, ackPacket.getRawData(), ackPacket.getSize());
+                        return;
+                    }
+
+                    DGS::EntityTransfer e{};
+                    if (!p.tryUnpackEntityTransfer(e)) return;   // malformed: drop it, stay up
+
+                    auto it = lastKnown.find(e.uuid);
+                    if (it != lastKnown.end() && !validateMoveDGS(e, it->second, csX, csY, csZ))
+                    {
+                        std::cout << "[Validator] VIOLATION detected (TCP) uuid=" << e.uuid << std::endl;
+                        return;
+                    }
+
+                    lastKnown[e.uuid] = {
+                        e.chunkX * csX + e.pos[0],
+                        e.chunkY * csY + e.pos[1],
+                        e.chunkZ * csZ + e.pos[2],
+                        nowMs(),
+                        e.stats.speed[0]
+                    };
+
+                    if (persistenceUp &&
+                        !persistence.send(persistence.getSocketFD(), p.getRawData(), p.getSize()))
+                    {
+                        // It was there and now it is not: say it ONCE and stop trying, rather than a line
+                        // per accepted entity for the rest of the process's life.
+                        persistenceUp = false;
+                        std::cerr << "[Validator] persistence link lost -> accepted state is no longer "
+                                     "forwarded" << std::endl;
+                    }
+                }))
                 {
                     epoll_ctl(epollFD, EPOLL_CTL_DEL, fd, nullptr);
                     tcpSocket.closeClient(fd);
                     zoneFDs.erase(fd);
                     gate.forget(fd);
-                    continue;
-                }
-
-                DGS::Packet p;
-                p.setBuffer(buffer, bytes);
-
-                // NODE-ONLY PORT: only zones ask for verdicts here. Unauthenticated, anyone could ask
-                // this node to bless a movement — or watch other people's state go past in the request.
-                if (gate.consume(fd, p)) continue;
-                if (!gate.allows(fd)) { gate.refuse(fd, (int)p.getType()); continue; }
-
-                if (p.getType() == DGS::PKT_VALIDATE_REQ)
-                {
-                    // P2: request-ack from the zones (ownerZone predicts, the validator arbitrates).
-                    DGS::ValidateRequest req = p.unpackValidateRequest();
-                    // kind=0 movement → validateMove; kind=1 action (destroy/place/ACT_TRANSFER) →
-                    // validateAction, FAIL-CLOSED (P7 §2.3/§3.7): with no verdict from the module it is
-                    // rejected.
-                    bool ok = (req.kind == 0) ? validateMoveRequest(req, csX, csY, csZ)
-                                              : validateActionRequest(req);
-
-                    DGS::ValidateAck ack{};
-                    ack.requestId = req.requestId;
-                    ack.verdict   = ok ? 1 : 0;
-                    // weight: intensity of the suspicion (only when it is a violation)
-                    ack.weight    = ok ? 0 : 1;
-                    if (!ok)
-                    {
-                        std::cout << "[Validator] VIOLATION detected (REQ) uuid=" << req.entityUuid
-                                  << " zone=" << req.ownerZone << " kind=" << (int)req.kind << std::endl;
-                    }
-                    DGS::Packet ackPacket;
-                    ackPacket.pack(ack);
-                    tcpSocket.send(fd, ackPacket.getRawData(), ackPacket.getSize());
-                    continue;
-                }
-
-                DGS::EntityTransfer e{};
-                if (!p.tryUnpackEntityTransfer(e)) continue;   // malformed: drop it, stay up
-
-                auto it = lastKnown.find(e.uuid);
-                if (it != lastKnown.end() && !validateMoveDGS(e, it->second, csX, csY, csZ))
-                {
-                    std::cout << "[Validator] VIOLATION detected (TCP) uuid=" << e.uuid << std::endl;
-                    continue;
-                }
-
-                lastKnown[e.uuid] = {
-                    e.chunkX * csX + e.pos[0],
-                    e.chunkY * csY + e.pos[1],
-                    e.chunkZ * csZ + e.pos[2],
-                    nowMs(),
-                    e.stats.speed[0]
-                };
-
-                if (persistenceUp &&
-                    !persistence.send(persistence.getSocketFD(), p.getRawData(), p.getSize()))
-                {
-                    // It was there and now it is not: say it ONCE and stop trying, rather than a line
-                    // per accepted entity for the rest of the process's life.
-                    persistenceUp = false;
-                    std::cerr << "[Validator] persistence link lost -> accepted state is no longer "
-                                 "forwarded" << std::endl;
+                    framers.erase(fd);
                 }
             }
         }

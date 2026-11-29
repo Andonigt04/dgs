@@ -3,7 +3,7 @@
 //
 // A viewer is only worth anything if what it shows is what the cluster is doing, and that has nothing
 // to do with the drawing. So the decoding, the ownership colouring and the expiry live in
-// `views/viewer_state.h` with no raylib, and this test drives them against a node that is actually
+// `include/dgs/observer.h` (ObserverState) with no window, and this test drives them against a node that is actually
 // running: a real `zone_node`, a real player moving over UDP, and the observer subscription that the
 // viewer uses.
 //
@@ -26,7 +26,7 @@
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 #include "include/dgs/network.h"
 #include "include/dgs/packet.h"
-#include "views/viewer_state.h"
+#include "include/dgs/observer.h"
 
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -163,7 +163,7 @@ static void subscribe(DGS::UDPSocket& udp, const char* token = kObserveToken)
 /// through, the position froze, and it read as "the viewer does not decode movement". Staying
 /// subscribed has to be an active act in the test too, or the test is not doing what the viewer does.
 /// `keepAlive = false` is for the two cases that need the lease to lapse on purpose.
-static void pump(DGS::UDPSocket& udp, DGS::ViewerState& st, int ms, bool keepAlive = true)
+static void pump(DGS::UDPSocket& udp, DGS::ObserverState& st, int ms, bool keepAlive = true)
 {
     const auto t0 = std::chrono::steady_clock::now();
     uint64_t lastHello = 0;
@@ -235,7 +235,7 @@ int main(int argc, char** argv)
     { timeval tv2{}; tv2.tv_usec = 50000;
       setsockopt(viewer.getSocketFD(), SOL_SOCKET, SO_RCVTIMEO, &tv2, sizeof(tv2)); }
 
-    DGS::ViewerState state(kChunkM, /*ttlMs*/ 1200);
+    DGS::ObserverState state(kChunkM, /*ttlMs*/ 1200);
 
     // The viewer knows the zone from the head's list; here it is handed the same thing directly, since
     // `head_routing_e2e` already covers that the head answers PKT_ZONE_LIST correctly.

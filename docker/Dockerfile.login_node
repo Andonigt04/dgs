@@ -1,0 +1,30 @@
+ARG BASE_IMAGE=dgs-base:latest
+FROM ${BASE_IMAGE} AS builder
+
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && \
+    cmake --build build --target login_node -j$(nproc)
+
+# Runtime stage, hardened (Trivy DS-0002/DS-0029/DS-0026, Kubescape C-0013):
+#   - non-root fixed UID/GID 10001, so the k8s `runAsNonRoot` + `runAsUser: 10001` policy matches it;
+#   - `--no-install-recommends`, only the shared libraries the binary actually links;
+#   - no shell is needed at runtime, but ubuntu keeps one: the k8s securityContext makes the root
+#     filesystem read-only and drops every capability, which is what actually contains it.
+FROM ubuntu:22.04
+
+RUN apt-get update && apt-get install -y --no-install-recommends libssl3 ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -r -g 10001 dgs && useradd -r -u 10001 -g dgs -s /usr/sbin/nologin -M dgs
+
+COPY --from=builder /app/build/login_node /usr/local/bin/login_node
+
+EXPOSE 24443
+
+# The account store lives here (LOGIN_ACCOUNTS); k8s mounts a PVC (root fs is read-only).
+RUN mkdir -p /var/lib/dgs && chown 10001:10001 /var/lib/dgs
+WORKDIR /var/lib/dgs
+USER 10001:10001
+# Liveness lives in the k8s probes (they can speak the protocol); a Dockerfile HEALTHCHECK is
+# ignored by Kubernetes and would only duplicate them.
+HEALTHCHECK NONE
+
+CMD ["login_node"]

@@ -173,11 +173,11 @@ int main(int argc, char** argv)
         // `run` prints one line per node even when the exec fails, with the ports it believes in.
         const bool headOk  = out.find("head_server_node") == std::string::npos ||
                              out.find("head_server_node pid=") == std::string::npos ||
-                             out.find("TCP:42424") != std::string::npos;
+                             out.find("TCP:24424") != std::string::npos;
         const bool validOk = out.find("validador_node pid=") == std::string::npos ||
-                             out.find("UDP:42427/TCP:42428") != std::string::npos;
+                             out.find("UDP:24427/TCP:24428") != std::string::npos;
         const bool zoneOk  = out.find("zone_node pid=") == std::string::npos ||
-                             out.find("UDP:42425") != std::string::npos;
+                             out.find("UDP:24425") != std::string::npos;
         check(headOk && validOk && zoneOk,
               "the ports it prints belong to the node it names (the table is not off by one)");
     }

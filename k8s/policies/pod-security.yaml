@@ -1,0 +1,56 @@
+# Kyverno admission policy for the `dgs` namespace — Deny, not Audit: a pod that breaks a rule is
+# REJECTED at `kubectl apply`, not reported later. CEL `ValidatingPolicy` (Kyverno ≥ 1.20 no longer
+# executes the legacy `kyverno.io/v1 ClusterPolicy`).
+#
+# The same file is run OFFLINE against every manifest in k8s/ on each commit
+# (`tools/ci/kyverno_check.sh`, the `k8s-posture` job), so a manifest the cluster would refuse fails in
+# CI first. `autogen` makes the same rules apply to the Deployments and StatefulSets that create the
+# pods, which is what lets the offline check run on the manifests as written.
+#
+# Install Kyverno in the cluster: `helm install kyverno kyverno/kyverno -n kyverno --create-namespace`.
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: dgs-pod-security
+spec:
+  validationActions: [Deny]
+  autogen:
+    podControllers:
+      controllers: [deployments, statefulsets]
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+    # Only the `dgs` namespace. (A CEL matchCondition on `object.metadata.namespace` breaks the
+    # autogen for Deployments — measured: every manifest came back "skip" — so it is a selector.)
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: dgs
+  variables:
+    - name: allContainers
+      expression: "object.spec.containers + object.spec.?initContainers.orValue([])"
+  validations:
+    - message: "hostNetwork / hostPID / hostIPC are not allowed in dgs"
+      expression: >-
+        !object.spec.?hostNetwork.orValue(false) &&
+        !object.spec.?hostPID.orValue(false) &&
+        !object.spec.?hostIPC.orValue(false)
+    - message: "the pod must set securityContext.runAsNonRoot: true"
+      expression: "object.spec.?securityContext.?runAsNonRoot.orValue(false) == true"
+    - message: "the pod must use seccompProfile RuntimeDefault"
+      expression: "object.spec.?securityContext.?seccompProfile.?type.orValue('') == 'RuntimeDefault'"
+    - message: "every container needs allowPrivilegeEscalation: false and must not be privileged"
+      expression: >-
+        variables.allContainers.all(c,
+          c.?securityContext.?allowPrivilegeEscalation.orValue(true) == false &&
+          !c.?securityContext.?privileged.orValue(false))
+    - message: "every container needs readOnlyRootFilesystem: true"
+      expression: "variables.allContainers.all(c, c.?securityContext.?readOnlyRootFilesystem.orValue(false) == true)"
+    - message: "every container must drop ALL capabilities"
+      expression: "variables.allContainers.all(c, c.?securityContext.?capabilities.?drop.orValue([]).exists(d, d == 'ALL'))"
+    - message: "every container needs cpu and memory limits"
+      expression: >-
+        variables.allContainers.all(c,
+          'cpu' in c.?resources.?limits.orValue({}) && 'memory' in c.?resources.?limits.orValue({}))

@@ -1,0 +1,198 @@
+# NetworkPolicies: DEFAULT DENY, then exactly the flows the nodes open (read from the code, not
+# guessed: every `.connect(` in nodes/*.cpp). Enforced by the CNI — Cilium in the memo; with a CNI that
+# does not enforce policies (minikube's default kindnet) these are accepted and IGNORED, which is why
+# `tools/k8s/verify_policies.sh` probes a denied flow instead of trusting `kubectl apply`.
+#
+#   zone-node  → head-server:24424, validador:24428, social:24430, persistence:24429
+#   validador  → head-server:24424, persistence:24429
+#   social     → persistence:24429
+#   persistence→ mongodb:27017
+#   head-server→ kube-apiserver (scaling zone-node)
+#   DGS pods   → world:24431 (node port; setting the clock needs the cluster secret)
+#   players    → PLAYER ports (include/dgs/player_listener.h): head-server:24434 (zone discovery),
+#                social:24440 (chat), world:24441 (clock) — server-auth TLS, a fixed packet list each —
+#                and zone-node:24425/udp (game plane). The node ports (24424/24430/24431) are DGS-only.
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: dgs
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: dgs
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: head-server
+  namespace: dgs
+spec:
+  podSelector:
+    matchLabels: { app: head-server }
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from: [{ podSelector: {} }]                   # node port: DGS pods only (mutual TLS)
+      ports: [{ protocol: TCP, port: 24424 }]
+    - ports: [{ protocol: TCP, port: 24434 }]      # PLAYER port: anyone (zone queries only)
+  egress:
+    - ports: [{ protocol: TCP, port: 443 }, { protocol: TCP, port: 6443 }]   # kube-apiserver
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: zone-node
+  namespace: dgs
+spec:
+  podSelector:
+    matchLabels: { app: zone-node }
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - ports: [{ protocol: UDP, port: 24425 }]   # players and observers
+  egress:
+    - to: [{ podSelector: { matchLabels: { app: head-server } } }]
+      ports: [{ protocol: TCP, port: 24424 }]
+    - to: [{ podSelector: { matchLabels: { app: validador } } }]
+      ports: [{ protocol: TCP, port: 24428 }]
+    - to: [{ podSelector: { matchLabels: { app: social } } }]
+      ports: [{ protocol: TCP, port: 24430 }]
+    - to: [{ podSelector: { matchLabels: { app: persistence } } }]
+      ports: [{ protocol: TCP, port: 24429 }]
+    - ports: [{ protocol: UDP }]   # replies to players: their addresses are not known in advance
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: validador
+  namespace: dgs
+spec:
+  podSelector:
+    matchLabels: { app: validador }
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from: [{ podSelector: { matchLabels: { app: zone-node } } }]
+      ports: [{ protocol: TCP, port: 24428 }, { protocol: UDP, port: 24427 }]
+  egress:
+    - to: [{ podSelector: { matchLabels: { app: head-server } } }]
+      ports: [{ protocol: TCP, port: 24424 }]
+    - to: [{ podSelector: { matchLabels: { app: persistence } } }]
+      ports: [{ protocol: TCP, port: 24429 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: social
+  namespace: dgs
+spec:
+  podSelector:
+    matchLabels: { app: social }
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from: [{ podSelector: { matchLabels: { app: zone-node } } }]
+      ports: [{ protocol: TCP, port: 24430 }]      # node port
+    # PLAYER port: chat. ⚠️ Before it existed this policy let ONLY zones in, so in the cluster no player
+    # could reach the social node at all — chat worked only on loopback demos.
+    - ports: [{ protocol: TCP, port: 24440 }]
+  egress:
+    - to: [{ podSelector: { matchLabels: { app: persistence } } }]
+      ports: [{ protocol: TCP, port: 24429 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: persistence
+  namespace: dgs
+spec:
+  podSelector:
+    matchLabels: { app: persistence }
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app: validador } }
+        - podSelector: { matchLabels: { app: zone-node } }
+        - podSelector: { matchLabels: { app: social } }
+      ports: [{ protocol: TCP, port: 24429 }]
+  egress:
+    - to: [{ podSelector: { matchLabels: { app: mongodb } } }]
+      ports: [{ protocol: TCP, port: 27017 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mongodb
+  namespace: dgs
+spec:
+  podSelector:
+    matchLabels: { app: mongodb }
+  policyTypes: ["Ingress"]
+  ingress:
+    - from: [{ podSelector: { matchLabels: { app: persistence } } }]
+      ports: [{ protocol: TCP, port: 27017 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: world
+  namespace: dgs
+spec:
+  podSelector:
+    matchLabels: { app: world }
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from: [{ podSelector: {} }]                 # node port: zones, validator, ops tooling in-cluster
+      ports: [{ protocol: TCP, port: 24431 }]
+    - ports: [{ protocol: TCP, port: 24441 }]    # PLAYER port: the game reads the clock here
+  egress: []                                    # it calls nobody
+---
+# GET /metrics (:9464, include/dgs/metrics.h) on every node — from Prometheus in `dgs-monitoring` and
+# NOTHING else. The exporter is bounded (one connection, 1 s, 4 KB), but it still lists every node's
+# internals: players have no business reaching it. NetworkPolicies are additive, so this one rule opens
+# exactly that port on all pods without touching their per-node policies above.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-metrics-scrape
+  namespace: dgs
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: dgs-monitoring
+          podSelector:
+            matchLabels: { app: prometheus }
+      ports:
+        - { protocol: TCP, port: 9464 }
+---
+# login: players reach it over HTTPS (24443); it calls nobody (accounts are a file on its PVC).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: login
+  namespace: dgs
+spec:
+  podSelector:
+    matchLabels: { app: login }
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - ports: [{ protocol: TCP, port: 24443 }]
+  egress: []

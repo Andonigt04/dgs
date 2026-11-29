@@ -40,7 +40,7 @@ static void check(bool ok, const char* msg)
     else    { ++g_fail; std::printf("  [FAIL] %s\n", msg); }
 }
 
-static const int kPort = 42424;
+static const int kPort = 24424;
 
 /** @brief Is something already listening on the port? Checked BEFORE starting: an orphaned node from
  *  another run would give us a green that is not ours. */

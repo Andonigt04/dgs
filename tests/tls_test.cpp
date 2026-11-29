@@ -23,6 +23,10 @@
 //      than a packet that was never sent or a tap watching the wrong socket.
 //   F. ONE CONNECTION, TWO THREADS: a sender and a receiver on the same descriptor at the same time,
 //      which is exactly what `Client` does and what TLS does not tolerate by itself.
+//   G. a peer that connects and says nothing cannot stall the listener (bounded handshake).
+//   H. a certificate from OUR CA but for ANOTHER NAME is refused — the connector checks it reached the
+//      host it dialled (H2: the same dial by name to a certificate that carries the name works).
+//   I. ROTATION: a listener that is already running picks up new certificate files on disk.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 #include "include/dgs/network.h"
 #include "include/dgs/packet.h"
@@ -279,6 +283,54 @@ int main(int argc, char** argv)
         srv.join();
     }
 
+    // ══ H. The right CA, the WRONG NAME: the certificate is not for the host that was dialled ═════
+    // What a compromised node looks like to everybody else: its own certificate, signed by our CA and
+    // perfectly valid — for a different name. Chain verification alone (all C checks) accepts it; only
+    // the connector's name check (`tlsExpectPeer`) refuses it. H2 is the positive control on the NAME
+    // path (A already covers the IP path): the same dial by name to a certificate that carries it.
+    // One server per dial: `server` serves a single connection, so a second dial to the same one
+    // would be refused for having nobody to talk to — a refusal that proves nothing.
+    auto dialWrongName = [](const char* host, int port) {
+        std::atomic<bool> sReady{false}, accepted{false}, gotSecret{false}, stop{false};
+        setCerts("wrongname.crt", "wrongname.key", "ca.crt");
+        std::thread srv(server, std::ref(sReady), std::ref(accepted), std::ref(gotSecret),
+                        std::ref(stop), port);
+        while (!sReady) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        setCerts("node.crt", "node.key", "ca.crt");
+        DGS::TCPSocket c;
+        const bool up = c.connect(host, port, 2000);
+        stop = true;
+        srv.join();
+        return up;
+    };
+    {
+        const bool byIp   = dialWrongName("127.0.0.1", kPort + 14);
+        const bool byName = dialWrongName("localhost", kPort + 18);
+        std::printf("    a valid certificate for another name -> by IP %s, by name %s\n",
+                    byIp ? "ACCEPTED" : "refused", byName ? "ACCEPTED" : "refused");
+        check(!byIp,   "H · by IP: a certificate from OUR CA but for another name is REFUSED");
+        check(!byName, "H · by name: the same certificate is REFUSED");
+    }
+    {
+        std::atomic<bool> sReady{false}, accepted{false}, gotSecret{false}, stop{false};
+        setCerts("node.crt", "node.key", "ca.crt");
+        std::thread srv(server, std::ref(sReady), std::ref(accepted), std::ref(gotSecret),
+                        std::ref(stop), kPort + 16);
+        while (!sReady) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        DGS::TCPSocket c;
+        bool up = false;
+        for (int i = 0; i < 100 && !up; ++i) {
+            if (c.connect("localhost", kPort + 16, 2000)) up = true;
+            else std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        if (up) { DGS::Packet p = secretPacket(); c.send(c.getSocketFD(), p.getRawData(), p.getSize()); }
+        for (int i = 0; i < 100 && !gotSecret; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        check(up && gotSecret.load(), "H2 · the same dial BY NAME to a certificate that carries it works");
+        stop = true;
+        srv.join();
+    }
+
     // ══ D. No certificates configured: plain, and still working ══════════════════════════════════
     {
         setCerts(nullptr, nullptr, nullptr);
@@ -514,6 +566,64 @@ int main(int argc, char** argv)
         stop2 = true;
         srv2.join();
         unsetenv("DGS_TLS_HANDSHAKE_MS");
+    }
+
+    // ══ I. Rotation: a RUNNING listener picks up new certificate files ═══════════════════════════
+    // Certificates are short-lived (90 days here, hours from cert-manager), a listener lives as long as
+    // its node. Observed through the name check: the listener starts with a certificate for 127.0.0.1
+    // (the dial works), its files are then REPLACED on disk by the wrong-name one, and a NEW dial must
+    // now be refused — which only happens if the running listener reloaded. (Without the reload the
+    // second dial is accepted, which is the counter-proof.) Then the good files come back and a third
+    // dial works again: rotation, not a one-way switch.
+    {
+        const std::string rot = g_dir + "/rotating";
+        std::system(("mkdir -p '" + rot + "'").c_str());
+        auto install = [&](const char* crt, const char* key) {
+            // Write-then-rename, the way a mounted Secret swaps: never a half-written file.
+            std::system(("cp '" + g_dir + "/" + crt + "' '" + rot + "/srv.crt.tmp' && cp '" + g_dir + "/" + key +
+                         "' '" + rot + "/srv.key.tmp' && mv '" + rot + "/srv.crt.tmp' '" + rot +
+                         "/srv.crt' && mv '" + rot + "/srv.key.tmp' '" + rot + "/srv.key'").c_str());
+        };
+        install("node.crt", "node.key");
+        setenv("DGS_TLS_CERT", (rot + "/srv.crt").c_str(), 1);
+        setenv("DGS_TLS_KEY",  (rot + "/srv.key").c_str(),  1);
+        setenv("DGS_TLS_CA",   (g_dir + "/ca.crt").c_str(), 1);
+
+        std::atomic<bool> up{false}, stop{false};
+        std::thread srv([&] {
+            DGS::TCPSocket s;
+            if (!s.listen(kPort + 20)) { up = true; return; }
+            { timeval ta{}; ta.tv_usec = 100000;
+              setsockopt(s.getSocketFD(), SOL_SOCKET, SO_RCVTIMEO, &ta, sizeof(ta)); }
+            up = true;
+            while (!stop) { const int fd = s.accept(); if (fd >= 0) s.closeClient(fd); }
+        });
+        while (!up) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+        auto dial = [&] {
+            setCerts("node.crt", "node.key", "ca.crt");   // the CLIENT's own identity never changes
+            DGS::TCPSocket c;
+            const bool ok = c.connect("127.0.0.1", kPort + 20, 2000);
+            setenv("DGS_TLS_CERT", (rot + "/srv.crt").c_str(), 1);
+            setenv("DGS_TLS_KEY",  (rot + "/srv.key").c_str(),  1);
+            return ok;
+        };
+        const bool before = dial();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));   // a distinct mtime
+        install("wrongname.crt", "wrongname.key");
+        const bool afterSwap = dial();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        install("node.crt", "node.key");
+        const bool afterBack = dial();
+        std::printf("    rotation: before %s, after swapping in another name's cert %s, back %s\n",
+                    before ? "accepted" : "REFUSED", afterSwap ? "ACCEPTED" : "refused",
+                    afterBack ? "accepted" : "REFUSED");
+        check(before,     "I · the running listener serves its starting certificate");
+        check(!afterSwap, "I · after the files change on disk, NEW handshakes use the new certificate");
+        check(afterBack,  "I · and rotating back works too (rotation, not a one-way switch)");
+        stop = true;
+        srv.join();
+        setCerts("node.crt", "node.key", "ca.crt");
     }
 
     std::printf("\n== tls_test: %d OK · %d FAILED ==\n", g_pass, g_fail);

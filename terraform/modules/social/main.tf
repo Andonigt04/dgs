@@ -1,4 +1,4 @@
-# Módulo social — nodo social/cuenta (TCP:42430) (§3.8, P8). Refleja la configuración del plano
+# Módulo social — nodo social/cuenta (TCP:24430) (§3.8, P8). Refleja la configuración del plano
 # social de P7: las zonas se SUSCRIBEN (SOCIAL_HOST/SOCIAL_TCP_PORT) para recibir bans/permisos.
 
 terraform {
@@ -27,7 +27,7 @@ resource "kubernetes_deployment" "social" {
           image = "dgs-social-node:latest"
           image_pull_policy = "IfNotPresent"
           port {
-            container_port = 42430
+            container_port = 24430
           }
           env {
             name  = "PERSISTENCE_HOST"
@@ -35,11 +35,11 @@ resource "kubernetes_deployment" "social" {
           }
           env {
             name  = "PERSISTENCE_PORT"
-            value = "42429"
+            value = "24429"
           }
           env {
             name  = "SOCIAL_TCP_PORT"
-            value = "42430"
+            value = "24430"
           }
           resources {
             requests = { cpu = "100m", memory = "128Mi" }

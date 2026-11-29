@@ -1,0 +1,206 @@
+name: Security
+
+# Every push and every pull request, like the CI. The long fuzzing campaign (10 min per target set)
+# runs on pull requests, where it gates a merge; a push gets a 1-minute pass per target so a branch
+# still finds the cheap crashes on every commit.
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  schedule:
+    - cron: '17 3 * * 1'   # weekly: new CVEs land in images that did not change
+  workflow_dispatch: {}
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # ── Secrets in the history ──────────────────────────────────────────────────────────────────────
+  gitleaks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # the WHOLE history: a key removed in a later commit is still leaked
+      - name: Install gitleaks (pinned + sha256)
+        run: ./tools/ci/install_tools.sh "$HOME/.local/bin" gitleaks
+      - name: Scan history
+        run: ~/.local/bin/gitleaks git . --no-banner --redact -v --exit-code 1
+      # The workflows themselves: they cannot be run anywhere but GitHub, so a typo in one is found
+      # only when it silently does nothing. actionlint checks syntax, expressions and the shell in `run:`.
+      - name: Lint the workflows
+        run: |
+          ./tools/ci/install_tools.sh "$HOME/.local/bin" actionlint
+          ~/.local/bin/actionlint -color .github/workflows/*.yml
+
+  # ── Static analysis ─────────────────────────────────────────────────────────────────────────────
+  clang-tidy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ libssl-dev
+          # The same clang-tidy the gate was calibrated with (.clang-tidy lists what each disabled
+          # check counted on this code base). A different major version can add findings.
+          python3 -m pip install --user clang-tidy==23.1.4
+      - name: Configure (compile_commands.json)
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+      - name: clang-tidy (every enabled check is an error)
+        run: |
+          ls src/*.cpp nodes/*.cpp | grep -v persistance_node.cpp \
+            | xargs -P"$(nproc)" -n1 ~/.local/bin/clang-tidy -p build --quiet
+        # persistance_node.cpp needs the mongocxx headers to even parse; this job does not install the
+        # driver. It is covered by the analyzer when built with mongo locally.
+
+  # ── In-process fuzzing (libFuzzer + ASan + UBSan) ───────────────────────────────────────────────
+  libfuzzer:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [packet, framer, auth]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build clang libssl-dev
+      - name: Build fuzz targets
+        run: |
+          cmake -S . -B build-fuzz -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+                -DDGS_BUILD_NODES=OFF -DDGS_FUZZ=ON
+          cmake --build build-fuzz
+      - name: Restore corpus
+        uses: actions/cache/restore@v4
+        with:
+          path: build-fuzz/fuzz-corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Fuzz
+        run: |
+          # 200 s × 3 targets ≈ 10 min per pull request; 60 s each on a plain push.
+          t=60; [ "${{ github.event_name }}" = pull_request ] && t=200
+          [ "${{ github.event_name }}" = schedule ] && t=1200
+          cd build-fuzz
+          ./fuzz_${{ matrix.target }} -max_total_time=$t -max_len=8192 -print_final_stats=1 \
+            -artifact_prefix=./crash- fuzz-corpus/${{ matrix.target }}
+      - name: Save corpus
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: build-fuzz/fuzz-corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+      - name: Upload crash
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: build-fuzz/crash-*
+
+  # ── Protocol fuzzing of LIVE nodes (Boofuzz against an ASan cluster) ────────────────────────────
+  boofuzz:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ libssl-dev
+          python3 -m pip install --user boofuzz==0.4.2
+      - name: Build nodes with ASan + UBSan
+        run: |
+          cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DDGS_ASAN=ON
+          cmake --build build-asan --target head_server_node zone_node validador_node social_node stub_rules
+      - name: Fuzz the head, validator, social node and zone
+        run: python3 tools/fuzz/boofuzz_nodes.py --build build-asan --cases 2000 --out /tmp/dgs-boofuzz
+      - name: Upload node logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boofuzz-logs
+          path: /tmp/dgs-boofuzz
+
+  # ── Chaos between real nodes (toxiproxy): latency, a stalled validator, a dead head ─────────────
+  # The zone must keep broadcasting through all of it and reconnect by itself. Counter-proof run
+  # locally: with the old blocking head reconnect the zone broadcast 0.0 datagrams/s while the head was
+  # down (38.7 with the fix).
+  chaos:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ libssl-dev
+          ./tools/ci/install_tools.sh "$HOME/.local/bin" toxiproxy-server
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target head_server_node zone_node validador_node demo_player stub_rules
+      - name: Chaos
+        run: python3 tools/chaos/toxiproxy_chaos.py --build build --out /tmp/dgs-chaos
+      - name: Upload node logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-logs
+          path: /tmp/dgs-chaos
+
+  # ── Vulnerabilities, misconfigurations and secrets in the tree (Trivy) ──────────────────────────
+  trivy-fs:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install trivy (pinned + sha256)
+        run: ./tools/ci/install_tools.sh "$HOME/.local/bin" trivy
+      - name: Misconfigurations (Dockerfiles, k8s manifests, Terraform)
+        run: ~/.local/bin/trivy config --quiet --exit-code 1 --severity HIGH,CRITICAL .
+      - name: Vulnerabilities + secrets in the tree
+        run: ~/.local/bin/trivy fs --quiet --exit-code 1 --severity HIGH,CRITICAL --scanners vuln,secret .
+
+  # ── Kubernetes posture (Kubescape) + admission policies (Kyverno, offline) ──────────────────────
+  k8s-posture:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install kubescape (pinned + sha256)
+        run: ./tools/ci/install_tools.sh "$HOME/.local/bin" kubescape
+      - name: Kubescape (NSA + MITRE frameworks)
+        # Compliance score threshold rather than zero findings: some controls (e.g. "images from an
+        # allowed registry") are only decidable against a live cluster's configuration.
+        run: |
+          ~/.local/bin/kubescape scan framework nsa,mitre k8s/ --format pretty-printer \
+            --compliance-threshold 80
+      - name: Install kyverno CLI (pinned + sha256)
+        run: ./tools/ci/install_tools.sh "$HOME/.local/bin" kyverno
+      - name: Kyverno CLI — every manifest must pass the admission policies, offline
+        # The SAME policies the cluster enforces at admission (k8s/policies/). Checking them here means
+        # a manifest that the cluster would reject fails on the commit, not on `kubectl apply`.
+        run: ./tools/ci/kyverno_check.sh
+      - name: Falco — the runtime rules load on top of the default ruleset (real binary, by digest)
+        run: ./tools/ci/falco_check.sh
+      - name: promtool — Prometheus config, alert rules and alert unit tests (k8s/monitoring)
+        run: ./tools/ci/prom_check.sh
+
+  # ── TLS configuration of a real node (testssl.sh) ───────────────────────────────────────────────
+  testssl:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ libssl-dev bsdmainutils dnsutils jq
+          ./tools/ci/install_tools.sh "$HOME/.local/bin" testssl.sh
+      - name: Build the head
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target head_server_node
+      - name: Scan a TLS head
+        run: ./tools/ci/testssl_node.sh build/head_server_node

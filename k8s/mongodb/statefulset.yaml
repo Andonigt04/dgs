@@ -14,14 +14,44 @@ spec:
       labels:
         app: mongodb
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: mongodb
           image: mongo:7-jammy
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
           ports:
             - containerPort: 27017
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
           volumeMounts:
+            - name: work
+              mountPath: /tmp
+            - name: configdb
+              mountPath: /data/configdb
             - name: mongo-data
               mountPath: /data/db
+      volumes:
+        - name: work
+          emptyDir: {}
+        - name: configdb
+          emptyDir: {}
   volumeClaimTemplates:
     - metadata:
         name: mongo-data

@@ -1,0 +1,523 @@
+# Grafana over the Prometheus in this namespace: one provisioned datasource and the "DGS overview"
+# dashboard (generated — edit the panels in the dashboard JSON below). Login is the admin account, whose
+# password lives in a Secret that k8s/deploy.sh creates once with a random value:
+#   kubectl -n dgs-monitoring get secret grafana-admin -o jsonpath='{.data.password}' | base64 -d
+# Reach it with `kubectl -n dgs-monitoring port-forward svc/grafana 3000` — there is no Ingress on
+# purpose: an ops dashboard does not belong on the internet.
+# The image is pinned by DIGEST (a tag is mutable).
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-provisioning
+  namespace: dgs-monitoring
+data:
+  datasource.yml: |
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        uid: prom
+        type: prometheus
+        access: proxy
+        url: http://prometheus.dgs-monitoring.svc:9090
+        isDefault: true
+  dashboards.yml: |
+    apiVersion: 1
+    providers:
+      - name: dgs
+        folder: DGS
+        type: file
+        options:
+          path: /var/lib/grafana/dashboards
+  dgs-overview.json: |
+    {
+     "uid": "dgs-overview",
+     "title": "DGS overview",
+     "schemaVersion": 39,
+     "time": {
+      "from": "now-1h",
+      "to": "now"
+     },
+     "refresh": "15s",
+     "panels": [
+      {
+       "type": "stat",
+       "title": "Nodes up",
+       "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 4,
+        "h": 4
+       },
+       "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+       },
+       "targets": [
+        {
+         "refId": "A",
+         "expr": "sum(up{job=\"dgs\"})",
+         "legendFormat": "{{pod}}"
+        }
+       ],
+       "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+       }
+      },
+      {
+       "type": "stat",
+       "title": "Zones (head)",
+       "gridPos": {
+        "x": 4,
+        "y": 0,
+        "w": 4,
+        "h": 4
+       },
+       "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+       },
+       "targets": [
+        {
+         "refId": "A",
+         "expr": "max(dgs_head_zones)",
+         "legendFormat": "{{pod}}"
+        }
+       ],
+       "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+       }
+      },
+      {
+       "type": "stat",
+       "title": "Players",
+       "gridPos": {
+        "x": 8,
+        "y": 0,
+        "w": 4,
+        "h": 4
+       },
+       "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+       },
+       "targets": [
+        {
+         "refId": "A",
+         "expr": "sum(dgs_zone_clients)",
+         "legendFormat": "{{pod}}"
+        }
+       ],
+       "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+       }
+      },
+      {
+       "type": "stat",
+       "title": "Validator per zone",
+       "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 6,
+        "h": 4
+       },
+       "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+       },
+       "targets": [
+        {
+         "refId": "A",
+         "expr": "dgs_zone_validator_state",
+         "legendFormat": "{{pod}}"
+        }
+       ],
+       "fieldConfig": {
+        "defaults": {
+         "mappings": [
+          {
+           "type": "value",
+           "options": {
+            "0": {
+             "text": "FAIL-OPEN",
+             "color": "red"
+            },
+            "1": {
+             "text": "ok",
+             "color": "green"
+            },
+            "2": {
+             "text": "breaker open",
+             "color": "orange"
+            }
+           }
+          }
+         ]
+        },
+        "overrides": []
+       }
+      },
+      {
+       "type": "stat",
+       "title": "Rules module crashed",
+       "gridPos": {
+        "x": 18,
+        "y": 0,
+        "w": 6,
+        "h": 4
+       },
+       "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+       },
+       "targets": [
+        {
+         "refId": "A",
+         "expr": "max(dgs_module_crashed)",
+         "legendFormat": "{{pod}}"
+        }
+       ],
+       "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+       }
+      },
+      {
+       "type": "timeseries",
+       "title": "Zone tick (ms)",
+       "gridPos": {
+        "x": 0,
+        "y": 4,
+        "w": 12,
+        "h": 8
+       },
+       "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+       },
+       "fieldConfig": {
+        "defaults": {
+         "unit": "ms"
+        },
+        "overrides": []
+       },
+       "targets": [
+        {
+         "refId": "A",
+         "expr": "histogram_quantile(0.5, sum by (pod, le) (rate(dgs_zone_tick_ms_bucket[1m])))",
+         "legendFormat": "p50 {{pod}}"
+        },
+        {
+         "refId": "B",
+         "expr": "histogram_quantile(0.99, sum by (pod, le) (rate(dgs_zone_tick_ms_bucket[1m])))",
+         "legendFormat": "p99 {{pod}}"
+        }
+       ]
+      },
+      {
+       "type": "timeseries",
+       "title": "Ticks over budget /s",
+       "gridPos": {
+        "x": 12,
+        "y": 4,
+        "w": 12,
+        "h": 8
+       },
+       "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+       },
+       "fieldConfig": {
+        "defaults": {
+         "unit": "short"
+        },
+        "overrides": []
+       },
+       "targets": [
+        {
+         "refId": "A",
+         "expr": "rate(dgs_zone_tick_overrun_total[1m])",
+         "legendFormat": "{{pod}}"
+        }
+       ]
+      },
+      {
+       "type": "timeseries",
+       "title": "Entities / clients per zone",
+       "gridPos": {
+        "x": 0,
+        "y": 12,
+        "w": 12,
+        "h": 8
+       },
+       "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+       },
+       "fieldConfig": {
+        "defaults": {
+         "unit": "short"
+        },
+        "overrides": []
+       },
+       "targets": [
+        {
+         "refId": "A",
+         "expr": "dgs_zone_entities",
+         "legendFormat": "entities {{pod}}"
+        },
+        {
+         "refId": "B",
+         "expr": "dgs_zone_clients",
+         "legendFormat": "clients {{pod}}"
+        },
+        {
+         "refId": "C",
+         "expr": "dgs_zone_ghosts",
+         "legendFormat": "ghosts {{pod}}"
+        }
+       ]
+      },
+      {
+       "type": "timeseries",
+       "title": "Egress (bytes/s)",
+       "gridPos": {
+        "x": 12,
+        "y": 12,
+        "w": 12,
+        "h": 8
+       },
+       "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+       },
+       "fieldConfig": {
+        "defaults": {
+         "unit": "Bps"
+        },
+        "overrides": []
+       },
+       "targets": [
+        {
+         "refId": "A",
+         "expr": "rate(dgs_bytes_tx_total[1m])",
+         "legendFormat": "tx {{pod}}"
+        },
+        {
+         "refId": "B",
+         "expr": "rate(dgs_bytes_rx_total[1m])",
+         "legendFormat": "rx {{pod}}"
+        }
+       ]
+      },
+      {
+       "type": "timeseries",
+       "title": "Anti-cheat verdicts /s",
+       "gridPos": {
+        "x": 0,
+        "y": 20,
+        "w": 12,
+        "h": 8
+       },
+       "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+       },
+       "fieldConfig": {
+        "defaults": {
+         "unit": "short"
+        },
+        "overrides": []
+       },
+       "targets": [
+        {
+         "refId": "A",
+         "expr": "rate(dgs_validator_move_accepted_total[1m])",
+         "legendFormat": "move ok"
+        },
+        {
+         "refId": "B",
+         "expr": "rate(dgs_validator_move_rejected_total[1m])",
+         "legendFormat": "move REJECTED"
+        },
+        {
+         "refId": "C",
+         "expr": "rate(dgs_validator_action_rejected_total[1m])",
+         "legendFormat": "action rejected"
+        },
+        {
+         "refId": "D",
+         "expr": "rate(dgs_zone_s1_blocked_total[1m])",
+         "legendFormat": "S1 blocked {{pod}}"
+        }
+       ]
+      },
+      {
+       "type": "timeseries",
+       "title": "Validation timeouts /s",
+       "gridPos": {
+        "x": 12,
+        "y": 20,
+        "w": 12,
+        "h": 8
+       },
+       "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+       },
+       "fieldConfig": {
+        "defaults": {
+         "unit": "short"
+        },
+        "overrides": []
+       },
+       "targets": [
+        {
+         "refId": "A",
+         "expr": "rate(dgs_zone_validation_timeouts_total[1m])",
+         "legendFormat": "{{pod}}"
+        }
+       ]
+      },
+      {
+       "type": "timeseries",
+       "title": "Perception pairs",
+       "gridPos": {
+        "x": 0,
+        "y": 28,
+        "w": 12,
+        "h": 8
+       },
+       "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+       },
+       "fieldConfig": {
+        "defaults": {
+         "unit": "short"
+        },
+        "overrides": []
+       },
+       "targets": [
+        {
+         "refId": "A",
+         "expr": "dgs_perception_pairs",
+         "legendFormat": "{{pod}}"
+        }
+       ]
+      },
+      {
+       "type": "timeseries",
+       "title": "TCP: frames /s and corrupt drops",
+       "gridPos": {
+        "x": 12,
+        "y": 28,
+        "w": 12,
+        "h": 8
+       },
+       "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+       },
+       "fieldConfig": {
+        "defaults": {
+         "unit": "short"
+        },
+        "overrides": []
+       },
+       "targets": [
+        {
+         "refId": "A",
+         "expr": "rate(dgs_tcp_frames_rx_total[1m])",
+         "legendFormat": "frames {{app}}"
+        },
+        {
+         "refId": "B",
+         "expr": "increase(dgs_tcp_corrupt_drops_total[5m])",
+         "legendFormat": "corrupt drops/5m {{app}}"
+        }
+       ]
+      }
+     ]
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  namespace: dgs-monitoring
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: grafana }
+  template:
+    metadata:
+      labels: { app: grafana }
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 472
+        runAsGroup: 472
+        fsGroup: 472
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: grafana
+          image: docker.io/grafana/grafana:12.1.0@sha256:11c2e6c7993917ea89292b942e3428f73907b2809d554154bfb8b4ceb2301cc8
+          env:
+            - name: GF_SECURITY_ADMIN_USER
+              value: admin
+            - name: GF_SECURITY_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: grafana-admin, key: password }
+            - name: GF_AUTH_ANONYMOUS_ENABLED
+              value: "false"
+            - name: GF_ANALYTICS_REPORTING_ENABLED
+              value: "false"
+            - name: GF_ANALYTICS_CHECK_FOR_UPDATES
+              value: "false"
+            - name: GF_PATHS_DATA
+              value: /var/lib/grafana/data
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 3000
+          readinessProbe:
+            httpGet: { path: /api/health, port: 3000 }
+          resources:
+            requests: { cpu: "50m",  memory: "128Mi" }
+            limits:   { cpu: "500m", memory: "512Mi" }
+          volumeMounts:
+            - { name: provisioning, mountPath: /etc/grafana/provisioning/datasources/datasource.yml, subPath: datasource.yml, readOnly: true }
+            - { name: provisioning, mountPath: /etc/grafana/provisioning/dashboards/dashboards.yml, subPath: dashboards.yml, readOnly: true }
+            - { name: provisioning, mountPath: /var/lib/grafana/dashboards/dgs-overview.json, subPath: dgs-overview.json, readOnly: true }
+            - { name: data, mountPath: /var/lib/grafana/data }
+            - { name: tmp,  mountPath: /tmp }
+      volumes:
+        - name: provisioning
+          configMap: { name: grafana-provisioning }
+        - name: data
+          emptyDir: { sizeLimit: 1Gi }
+        - name: tmp
+          emptyDir: { sizeLimit: 256Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  namespace: dgs-monitoring
+spec:
+  selector: { app: grafana }
+  ports:
+    - name: http
+      port: 3000
+      targetPort: 3000

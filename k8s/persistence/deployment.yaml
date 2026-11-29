@@ -10,18 +10,56 @@ spec:
       app: persistence
   template:
     metadata:
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9464"
+        prometheus.io/path: "/metrics"
       labels:
         app: persistence
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: persistence
           image: dgs-persistence-node:latest
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: Never
           env:
+            # GET /metrics (include/dgs/metrics.h), scraped by k8s/monitoring. Only Prometheus may reach
+            # it (k8s/network/policies.yaml, allow-metrics-scrape).
+            - name: METRICS_PORT
+              value: "9464"
+            # Mutual TLS, from the cert-manager Secret mounted below (k8s/tls/certificates.yaml).
+            - name: DGS_TLS_CERT
+              value: /etc/dgs/tls/tls.crt
+            - name: DGS_TLS_KEY
+              value: /etc/dgs/tls/tls.key
+            - name: DGS_TLS_CA
+              value: /etc/dgs/tls/ca.crt
             - name: MONGO_URI
               value: "mongodb://mongodb:27017"
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/dgs/tls
+              readOnly: true
+            - name: work
+              mountPath: /var/lib/dgs
           ports:
-            - containerPort: 42429
+            - name: metrics
+              containerPort: 9464
+              protocol: TCP
+            - containerPort: 24429
           resources:
             requests:
               cpu: "250m"
@@ -29,3 +67,10 @@ spec:
             limits:
               cpu: "1"
               memory: "512Mi"
+      volumes:
+        - name: tls
+          secret:
+            secretName: persistence-tls
+            defaultMode: 0440   # group-readable: fsGroup 10001 is how the non-root node reads it
+        - name: work
+          emptyDir: {}

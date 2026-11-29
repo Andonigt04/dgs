@@ -15,7 +15,11 @@
 // Account states (bans/permissions) are applied here and forwarded to the connected zones so they can
 // block entry. Write-through persistence → persistance_node (MongoDB) over TCP (PERSISTENCE_*).
 // ================================================================================================
+#include "include/dgs/player_listener.h"
+#include "include/dgs/ticket.h"
+#include "include/dgs/metrics.h"
 #include "include/dgs/network.h"
+#include "include/dgs/event_loop.h"
 #include "include/dgs/packet.h"
 #include "include/dgs/auth.h"
 #include "include/dgs/types.h"
@@ -271,14 +275,15 @@ int main()
     // 6 s; ordinary parent -> exit 141 (128 + SIGPIPE) within seconds of the head closing.
     // A closed peer is an ordinary event: `send` returns EPIPE and the reconnect paths handle it.
     std::signal(SIGPIPE, SIG_IGN);
+    DGS::Metrics::init("social");   // GET /metrics when METRICS_PORT is set (metrics.h)
     DGS::TCPSocket socialSocket;
-    const int socialPort = std::atoi(std::getenv("SOCIAL_TCP_PORT") ? std::getenv("SOCIAL_TCP_PORT") : "42430");
+    const int socialPort = std::atoi(DGS::envOr("SOCIAL_TCP_PORT", "24430"));
     if (!socialSocket.listen(socialPort))
     {
-        std::cerr << "[Social] Failed to listen on 42430" << std::endl;
+        std::cerr << "[Social] Failed to listen on 24430" << std::endl;
         return 1;
     }
-    std::cout << "[Social] Listening on TCP:42430 (social/account plane + chat)" << std::endl;
+    std::cout << "[Social] Listening on TCP:24430 (social/account plane + chat)" << std::endl;
 
     // Write-through to persistence, and — the half that did not exist — the RESTORE.
     //
@@ -294,8 +299,8 @@ int main()
     // a social node that listens but accepts nobody. The zone node has this same note twice, for the
     // same reason.
     DGS::TCPSocket persistence;
-    const char* persHost = std::getenv("PERSISTENCE_HOST") ? std::getenv("PERSISTENCE_HOST") : "persistence";
-    int         persPort = std::atoi(std::getenv("PERSISTENCE_PORT") ? std::getenv("PERSISTENCE_PORT") : "42429");
+    const char* persHost = DGS::envOr("PERSISTENCE_HOST", "persistence");
+    int         persPort = std::atoi(DGS::envOr("PERSISTENCE_PORT", "24429"));
 
     std::mutex                     linkMtx;
     std::unique_ptr<DGS::TCPSocket> linkReady;
@@ -304,8 +309,7 @@ int main()
     bool                           restoreMerged = false;
 
     const uint64_t startedMs = nowMs();
-    const int restoreDeadlineMs = std::atoi(std::getenv("SOCIAL_RESTORE_MS")
-                                            ? std::getenv("SOCIAL_RESTORE_MS") : "2000") + 1500;
+    const int restoreDeadlineMs = std::atoi(DGS::envOr("SOCIAL_RESTORE_MS", "2000")) + 1500;
 
     std::thread linkThread([&]{
         auto sock = std::unique_ptr<DGS::TCPSocket>(new DGS::TCPSocket());
@@ -319,13 +323,12 @@ int main()
         }
 
         std::vector<DGS::Packet> got;
-        if (!(std::getenv("SOCIAL_RESTORE") && std::string(std::getenv("SOCIAL_RESTORE")) == "0"))
+        if (!(std::string(DGS::envOr("SOCIAL_RESTORE", "")) == "0"))
         {
             DGS::Packet q; q.pack(DGS::PKT_SOCIAL_QUERY);
             sock->send(sock->getSocketFD(), q.getRawData(), q.getSize());
 
-            const int restoreMs = std::atoi(std::getenv("SOCIAL_RESTORE_MS")
-                                            ? std::getenv("SOCIAL_RESTORE_MS") : "2000");
+            const int restoreMs = std::atoi(DGS::envOr("SOCIAL_RESTORE_MS", "2000"));
             const uint64_t deadline = nowMs() + (uint64_t)restoreMs;
             uint8_t buf[8192];
             bool done = false;
@@ -364,12 +367,25 @@ int main()
     std::set<int> subscribers;
     SocialState st;
 
+    // THE PLAYER PORT (SOCIAL_PLAYER_PORT, default 24440; 0 = off — include/dgs/player_listener.h). The
+    // game's chat comes here; with mutual TLS on the port above a player could not connect at all. On
+    // this port a player may only CHAT (and receives what is broadcast to subscribers); bans and guild
+    // edits are refused there even with the cluster secret. Armed in the loop only once the restored
+    // state is merged — the same "not ready, leave it waiting" the node port gets from its backlog.
+    static DGS::PlayerListener players;
+    if (!players.start(std::atoi(DGS::envOr("SOCIAL_PLAYER_PORT", "24440")), "Social")) return 1;
+    bool playersArmed = false;
+
+    std::map<int, DGS::PacketFramer> framers;   // one per connection (event_loop.h)
+    std::vector<int> again;                      // TLS fds with decrypted bytes epoll cannot see
     while (true)
     {
         // ⚠️ A BOUNDED WAIT, not the infinite one this had. The restored state arrives on a worker and
         // has to be merged here, on the thread that owns `st` — with `-1` the node would sit blocked
         // until somebody happened to connect, so a node nobody talks to would never restore at all.
-        int n = epoll_wait(epollFD, events, 64, 200);
+        int n = epoll_wait(epollFD, events, 64, again.empty() ? 200 : 0);
+        for (int rfd : again) { if (n < 64) { events[n].data.fd = rfd; events[n].events = EPOLLIN; ++n; } }
+        again.clear();
 
         // The restored social plane, applied exactly once, through the SAME handlers that apply a live
         // delta. Replaying it any other way would be a second implementation of the rules, free to
@@ -395,7 +411,7 @@ int main()
             restoreMerged = true;
             std::vector<DGS::Packet> pending;
             { std::lock_guard<std::mutex> lk(linkMtx);
-              pending = std::move(restorePackets);
+              pending.swap(restorePackets);   // swap, not move: restorePackets is left defined-empty
               if (linkReady) { persistence = std::move(*linkReady); linkReady.reset(); } }
 
             int applied = 0;
@@ -436,9 +452,28 @@ int main()
                           << st.banned.size() << " bans, " << st.guilds.size() << " guilds)" << std::endl;
         }
 
+        if (restoreMerged && !playersArmed && players.eventFd() >= 0)
+        {
+            ev.data.fd = players.eventFd();
+            epoll_ctl(epollFD, EPOLL_CTL_ADD, players.eventFd(), &ev);
+            playersArmed = true;
+        }
+
         for (int i = 0; i < n; i++)
         {
             int fd = events[i].data.fd;
+
+            if (fd == players.eventFd())
+            {
+                players.drain(socialSocket, [&](int c) {
+                    subscribers.insert(c);
+                    ev.data.fd = c;
+                    epoll_ctl(epollFD, EPOLL_CTL_ADD, c, &ev);
+                    std::cout << "[Social] Player connected FD=" << c << std::endl;
+                    sendStateTo(socialSocket, c, st);
+                }, &again);
+                continue;
+            }
 
             if (fd == socialSocket.getSocketFD())
             {
@@ -454,46 +489,77 @@ int main()
             }
             else if (subscribers.count(fd))
             {
-                // An epoll wake-up is not proof of application data once TLS is on: the handshake's
-                // trailing records (a TLS 1.3 `NewSessionTicket`, say) wake it too, and the blocking
-                // read below would then wait for a message nobody sent. See `TCPSocket::pending`.
-                if (socialSocket.tlsEnabled() && !socialSocket.pending(fd)) continue;
+                // Non-blocking, framed per connection: see include/dgs/event_loop.h (a peer holding
+                // half a frame used to freeze this whole loop).
+                if (!DGS::drainFrames(socialSocket, fd, framers[fd], again, "Social", [&](DGS::Packet& p) {
 
-                uint8_t buffer[8192];
-                int bytes = socialSocket.receive(fd, buffer, sizeof(buffer));
-                if (bytes <= 0)
+                    // PLAYER PORT: a ticket, then chat — and no `gate` (a cluster secret grants nothing here).
+                    if (players.isPlayer(fd))
+                    {
+                        if (p.getType() == DGS::PKT_PLAYER_AUTH)
+                        {
+                            std::string ticket; uint32_t who = 0;
+                            if (DGS::unpackPlayerAuth(p, ticket) && DGS::verifyTicket(ticket, (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(), who))
+                                players.bindIdentity(fd, who);
+                            else
+                                std::cerr << "[Social] player fd=" << fd << ": invalid or expired ticket" << std::endl;
+                            return;
+                        }
+                        if (p.getType() != DGS::PKT_CHAT) { players.forbidden(fd, (int)p.getType()); return; }
+                        // ⚠️ A ChatMessage carries the uuid the client WROTE: anybody could chat as anybody.
+                        // With tickets (a cluster secret to verify them) the message must come from the
+                        // uuid this connection proved; without a secret the node cannot tell, and says so.
+                        uint8_t tk[32];
+                        if (DGS::ticketKey(tk))
+                        {
+                            DGS::ChatMessage peek{};
+                            try { DGS::Packet cp = p; peek = cp.unpackChatMessage(); } catch (...) { return; }
+                            const uint32_t who = players.identity(fd);
+                            if (who == 0 || peek.uuid != who)
+                            {
+                                players.forbidden(fd, (int)p.getType());
+                                return;
+                            }
+                        }
+                    }
+                    if (!players.isPlayer(fd) && gate.consume(fd, p)) return;
+
+                    // ⚠️ THIS PORT SERVES BOTH NODES AND PLAYERS NOW, so it cannot be gated wholesale —
+                    // the same split the head already makes for the same reason. A player's client sends
+                    // chat here and has no business holding the cluster secret; what stays privileged is
+                    // everything that CHANGES the world's social state: banning somebody, editing a guild.
+                    //
+                    // Chat arriving from a stranger is not a hole in the way an unauthenticated ban would
+                    // be: it is rate-limited per uuid, it is checked against the ban list, and it is the
+                    // one thing this node exists to carry for players.
+                    const DGS::PacketType t = p.getType();
+                    const bool privileged = t == DGS::PKT_SOCIAL_DELTA || t == DGS::PKT_ACCOUNT;
+                    if (privileged && !gate.allows(fd)) { gate.refuse(fd, (int)t); return; }
+
+                    // ⚠️ The handlers decode with the throwing `unpack*`, and nothing caught it: one truncated
+                    // PKT_CHAT — the packet any PLAYER may send, authenticated or not — terminated the social
+                    // node (found by `tests/malformed_e2e.cpp`). A bad packet costs that packet.
+                    try {
+                        switch (t)
+                        {
+                            case DGS::PKT_SOCIAL_DELTA: applySocialDelta(socialSocket, subscribers, fd, p, st, persistence); break;
+                            case DGS::PKT_CHAT:         handleChat(socialSocket, subscribers, gate, fd, p, st); break;
+                            case DGS::PKT_ACCOUNT:      handleAccount(socialSocket, subscribers, fd, p, st, persistence); break;
+                            default: break;
+                        }
+                    } catch (const std::exception& ex) {
+                        std::cerr << "[Social] malformed packet type " << (int)t << " (" << p.getSize()
+                                  << " B) from fd=" << fd << " dropped: " << ex.what() << std::endl;
+                    }
+                }))
                 {
                     epoll_ctl(epollFD, EPOLL_CTL_DEL, fd, nullptr);
                     socialSocket.closeClient(fd);
                     subscribers.erase(fd);
                     gate.forget(fd);
+                    players.forget(fd);
+                    framers.erase(fd);
                     g_fdUuid.erase(fd);
-                    continue;
-                }
-
-                DGS::Packet p;
-                p.setBuffer(buffer, bytes);
-
-                if (gate.consume(fd, p)) continue;
-
-                // ⚠️ THIS PORT SERVES BOTH NODES AND PLAYERS NOW, so it cannot be gated wholesale —
-                // the same split the head already makes for the same reason. A player's client sends
-                // chat here and has no business holding the cluster secret; what stays privileged is
-                // everything that CHANGES the world's social state: banning somebody, editing a guild.
-                //
-                // Chat arriving from a stranger is not a hole in the way an unauthenticated ban would
-                // be: it is rate-limited per uuid, it is checked against the ban list, and it is the
-                // one thing this node exists to carry for players.
-                const DGS::PacketType t = p.getType();
-                const bool privileged = t == DGS::PKT_SOCIAL_DELTA || t == DGS::PKT_ACCOUNT;
-                if (privileged && !gate.allows(fd)) { gate.refuse(fd, (int)t); continue; }
-
-                switch (t)
-                {
-                    case DGS::PKT_SOCIAL_DELTA: applySocialDelta(socialSocket, subscribers, fd, p, st, persistence); break;
-                    case DGS::PKT_CHAT:         handleChat(socialSocket, subscribers, gate, fd, p, st); break;
-                    case DGS::PKT_ACCOUNT:      handleAccount(socialSocket, subscribers, fd, p, st, persistence); break;
-                    default: break;
                 }
             }
         }

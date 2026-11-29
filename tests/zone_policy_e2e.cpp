@@ -61,6 +61,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <vector>
 
 static int g_pass = 0, g_fail = 0;
 static void check(bool ok, const char* msg)
@@ -86,6 +87,9 @@ static std::atomic<int>  g_statusCount{0};
 static std::atomic<int>  g_statusNotOk{0};   // status reports whose state was NOT "ok"
 static std::atomic<bool> g_validatorMute{false}; // the validator accepts but never answers
 static std::atomic<int>  g_socialFD{-1};         // so the main thread can push the ban
+// ...through the socket that ACCEPTED it: under TLS that socket owns the session, and a spare
+// `TCPSocket` writing to the same fd sent PLAIN bytes into an encrypted stream (the ban never arrived).
+static std::atomic<DGS::TCPSocket*> g_socialSock{nullptr};
 static std::atomic<int>  g_headAccepts{0};       // how many times the head accepted the zone
 static std::atomic<unsigned long long> g_lastReadMs{0};
 static std::atomic<unsigned long long> g_worstSilenceMs{0};   // longest gap between reads at the head
@@ -112,6 +116,12 @@ static unsigned long long worstSilenceMs()
     return std::max(g_worstSilenceMs.load(), open);
 }
 
+// ⚠️ EVERY FAKE SERVER HERE SERVES EACH CONNECTION ON ITS OWN THREAD. They used to serve one at a
+// time — accept, read it until it closed, accept again — which over plain TCP is invisible: the kernel
+// completes a waiting connection from the backlog without the application. Over TLS the handshake
+// happens INSIDE `accept()`, so a second connector waited for a listener that was busy reading the
+// first one, timed out ("TLS handshake (connect) failed: no detail"), and the test failed under TLS
+// for a reason that had nothing to do with what it measures.
 static void fakeHead(std::atomic<bool>& ready)
 {
     DGS::TCPSocket s;
@@ -119,64 +129,70 @@ static void fakeHead(std::atomic<bool>& ready)
     { timeval ta{}; ta.tv_usec = 200000;
       setsockopt(s.getSocketFD(), SOL_SOCKET, SO_RCVTIMEO, &ta, sizeof(ta)); }
     ready = true;
+    std::vector<std::thread> conns;
     while (!g_done) {
         const int fd = s.accept();
         if (fd < 0) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
-        ++g_headAccepts;
-        DGS::Command cmd{};
-        cmd.chunkSizeX = 1000.0f; cmd.chunkSizeY = 1000.0f; cmd.chunkSizeZ = 1000.0f;
-        cmd.port = kZoneUdp;
-        std::snprintf(cmd.addr, sizeof(cmd.addr), "127.0.0.1");
-        DGS::Packet p; p.pack(cmd);
-        s.send(fd, p.getRawData(), p.getSize());
-        uint8_t buf[8192];
-        timeval tv{}; tv.tv_usec = 300000;
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        // ⚠️ A READ TIMEOUT IS NOT A HANG-UP. Bailing out on the first 300 ms of silence forces the zone
-        // to reconnect, and every reconnection loses status reports — which is exactly what is being
-        // measured here. With a blanket `break` only 2 reports arrived in 20 s and it looked like the
-        // zone had stopped reporting: that was the instrument hanging up the phone.
-        while (!g_done) {
-            const int n = s.receive(fd, buf, sizeof(buf));
-            if (n == 0) break;          // peer really did hang up: go back to accept()
-            if (n < 0)  continue;       // just the 300 ms read timeout
-            // The gap between reads is how long the zone went WITHOUT SAYING ANYTHING. It is the direct
-            // observable for layer 3: a frozen tick shows up here as a long silence.
-            {
-                const unsigned long long t = msSinceStart();
-                const unsigned long long prev = g_lastReadMs.exchange(t);
-                if (prev != 0) {
-                    const unsigned long long gap = t - prev;
-                    unsigned long long worst = g_worstSilenceMs.load();
-                    while (gap > worst && !g_worstSilenceMs.compare_exchange_weak(worst, gap)) {}
+        // One thread per connection: under TLS the handshake needs this loop back in accept()
+        // (see the note above `fakeHead`).
+        conns.emplace_back([&s, fd] {
+            ++g_headAccepts;
+            DGS::Command cmd{};
+            cmd.chunkSizeX = 1000.0f; cmd.chunkSizeY = 1000.0f; cmd.chunkSizeZ = 1000.0f;
+            cmd.port = kZoneUdp;
+            std::snprintf(cmd.addr, sizeof(cmd.addr), "127.0.0.1");
+            DGS::Packet p; p.pack(cmd);
+            s.send(fd, p.getRawData(), p.getSize());
+            uint8_t buf[8192];
+            timeval tv{}; tv.tv_usec = 300000;
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            // ⚠️ A READ TIMEOUT IS NOT A HANG-UP. Bailing out on the first 300 ms of silence forces the zone
+            // to reconnect, and every reconnection loses status reports — which is exactly what is being
+            // measured here. With a blanket `break` only 2 reports arrived in 20 s and it looked like the
+            // zone had stopped reporting: that was the instrument hanging up the phone.
+            while (!g_done) {
+                const int n = s.receive(fd, buf, sizeof(buf));
+                if (n == 0) break;          // peer really did hang up: go back to accept()
+                if (n < 0)  continue;       // just the 300 ms read timeout
+                // The gap between reads is how long the zone went WITHOUT SAYING ANYTHING. It is the direct
+                // observable for layer 3: a frozen tick shows up here as a long silence.
+                {
+                    const unsigned long long t = msSinceStart();
+                    const unsigned long long prev = g_lastReadMs.exchange(t);
+                    if (prev != 0) {
+                        const unsigned long long gap = t - prev;
+                        unsigned long long worst = g_worstSilenceMs.load();
+                        while (gap > worst && !g_worstSilenceMs.compare_exchange_weak(worst, gap)) {}
+                    }
+                }
+                if (std::getenv("ZPOL_TRACE_READS"))
+                    std::printf("      [head read %4d B  type0=%d  t=%llu ms]\n",
+                                n, (int)buf[0], msSinceStart());
+                DGS::Packet r; r.setBuffer(buf, n);
+                if (r.getType() == DGS::PKT_METRICS) {
+                    g_activeEntities = (int)r.unpackServerMetrics().activeEntities;
+                    ++g_metricsSeen;
+                } else if (r.getType() == DGS::PKT_VALIDATOR_STATUS) {
+                    const DGS::ValidatorStatus st = r.unpackValidatorStatus();
+                    g_validatorState = (int)st.state;
+                    g_reqSent    = (int)st.reqSent;
+                    g_reqTimeout = (int)st.reqTimeout;
+                    ++g_statusCount;
+                    // ⚠️ EVERY status is remembered, not just the last one. The state OSCILLATES during an
+                    // outage — the breaker trips (2), exhausts its trips and fails open (0), reconnects
+                    // (1), trips again — so a single sample after the window is a coin toss. See the
+                    // assertion below.
+                    if ((int)st.state != 1) ++g_statusNotOk;
+                    std::printf("      [status #%d  t=%llu ms] state=%d reqSent=%u reqTimeout=%u\n",
+                                g_statusCount.load(), msSinceStart(),
+                                (int)st.state, st.reqSent, st.reqTimeout);
+                    std::fflush(stdout);
                 }
             }
-            if (std::getenv("ZPOL_TRACE_READS"))
-                std::printf("      [head read %4d B  type0=%d  t=%llu ms]\n",
-                            n, (int)buf[0], msSinceStart());
-            DGS::Packet r; r.setBuffer(buf, n);
-            if (r.getType() == DGS::PKT_METRICS) {
-                g_activeEntities = (int)r.unpackServerMetrics().activeEntities;
-                ++g_metricsSeen;
-            } else if (r.getType() == DGS::PKT_VALIDATOR_STATUS) {
-                const DGS::ValidatorStatus st = r.unpackValidatorStatus();
-                g_validatorState = (int)st.state;
-                g_reqSent    = (int)st.reqSent;
-                g_reqTimeout = (int)st.reqTimeout;
-                ++g_statusCount;
-                // ⚠️ EVERY status is remembered, not just the last one. The state OSCILLATES during an
-                // outage — the breaker trips (2), exhausts its trips and fails open (0), reconnects
-                // (1), trips again — so a single sample after the window is a coin toss. See the
-                // assertion below.
-                if ((int)st.state != 1) ++g_statusNotOk;
-                std::printf("      [status #%d  t=%llu ms] state=%d reqSent=%u reqTimeout=%u\n",
-                            g_statusCount.load(), msSinceStart(),
-                            (int)st.state, st.reqSent, st.reqTimeout);
-                std::fflush(stdout);
-            }
-        }
-        s.closeClient(fd);
+            s.closeClient(fd);
+        });
     }
+    for (auto& t : conns) t.join();
 }
 
 /// Fake validator: answers verdict 1 to everything... unless asked to go MUTE, which is how the
@@ -197,48 +213,61 @@ static void fakeValidator(std::atomic<bool>& ready)
     { timeval ta{}; ta.tv_usec = 200000;
       setsockopt(s.getSocketFD(), SOL_SOCKET, SO_RCVTIMEO, &ta, sizeof(ta)); }
     ready = true;
+    std::vector<std::thread> conns;
     while (!g_done) {
         if (g_validatorMute) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
         const int fd = s.accept();
         if (fd < 0) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
-        uint8_t buf[8192];
-        timeval tv{}; tv.tv_usec = 200000;
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        while (!g_done) {
-            const int n = s.receive(fd, buf, sizeof(buf));
-            if (n == 0) break;                             // peer hung up: go back to accept()
-            if (n < 0)  continue;                          // just the read timeout
-            if (g_validatorMute) continue;                 // holds the connection and stays silent
-            DGS::Packet r; r.setBuffer(buf, n);
-            if (r.getType() != DGS::PKT_VALIDATE_REQ) continue;
-            DGS::ValidateAck ack{};
-            ack.requestId = r.unpackValidateRequest().requestId;
-            ack.verdict = 1;
-            DGS::Packet a; a.pack(ack);
-            s.send(fd, a.getRawData(), a.getSize());
-        }
-        s.closeClient(fd);
+        // One thread per connection: under TLS the handshake needs this loop back in accept()
+        // (see the note above `fakeHead`).
+        conns.emplace_back([&s, fd] {
+            uint8_t buf[8192];
+            timeval tv{}; tv.tv_usec = 200000;
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            while (!g_done) {
+                const int n = s.receive(fd, buf, sizeof(buf));
+                if (n == 0) break;                             // peer hung up: go back to accept()
+                if (n < 0)  continue;                          // just the read timeout
+                if (g_validatorMute) continue;                 // holds the connection and stays silent
+                DGS::Packet r; r.setBuffer(buf, n);
+                if (r.getType() != DGS::PKT_VALIDATE_REQ) continue;
+                DGS::ValidateAck ack{};
+                ack.requestId = r.unpackValidateRequest().requestId;
+                ack.verdict = 1;
+                DGS::Packet a; a.pack(ack);
+                s.send(fd, a.getRawData(), a.getSize());
+            }
+            s.closeClient(fd);
+        });
     }
+    for (auto& t : conns) t.join();
 }
 
 static void fakeSocial(std::atomic<bool>& ready)
 {
     DGS::TCPSocket s;
     if (!s.listen(kSocialPort)) { ready = true; return; }
+    g_socialSock = &s;
     { timeval ta{}; ta.tv_usec = 200000;
       setsockopt(s.getSocketFD(), SOL_SOCKET, SO_RCVTIMEO, &ta, sizeof(ta)); }
     ready = true;
+    std::vector<std::thread> conns;
     while (!g_done) {
         const int fd = s.accept();
         if (fd < 0) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
-        g_socialFD = fd;                                   // the test pushes the ban through here
-        uint8_t buf[4096];
-        timeval tv{}; tv.tv_usec = 200000;
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        while (!g_done) s.receive(fd, buf, sizeof(buf));
-        g_socialFD = -1;
-        s.closeClient(fd);
+        // One thread per connection: under TLS the handshake needs this loop back in accept()
+        // (see the note above `fakeHead`).
+        conns.emplace_back([&s, fd] {
+            g_socialFD = fd;                                   // the test pushes the ban through here
+            uint8_t buf[4096];
+            timeval tv{}; tv.tv_usec = 200000;
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            while (!g_done) s.receive(fd, buf, sizeof(buf));
+            g_socialFD = -1;
+            s.closeClient(fd);
+        });
     }
+    for (auto& t : conns) t.join();
 }
 
 static void sendEntity(DGS::UDPSocket& udp, uint32_t uuid, float x)
@@ -353,8 +382,7 @@ int main(int argc, char** argv)
         ban.actorUuid = 1; ban.targetUuid = 6001; ban.action = DGS::ACC_BAN; ban.durationS = 0;
         std::snprintf(ban.reason, sizeof(ban.reason), "test");
         DGS::Packet pb; pb.pack(ban);
-        DGS::TCPSocket dummy;   // only to reuse `send(fd, ...)` over the social node's fd
-        dummy.send(g_socialFD.load(), pb.getRawData(), pb.getSize());
+        g_socialSock.load()->send(g_socialFD.load(), pb.getRawData(), pb.getSize());
         std::this_thread::sleep_for(std::chrono::milliseconds(400));
 
         sendEntity(udp, 6001, 0.0f);                   // the BANNED one

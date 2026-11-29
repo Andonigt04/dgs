@@ -1,0 +1,41 @@
+# "Sin firma no se despliega." Only images signed by THIS repository's CI workflow are admitted from
+# ghcr.io: keyless Cosign, the signature bound to the GitHub OIDC identity of `.github/workflows/ci.yml`
+# running on `main` (the `images` job signs every pushed digest and verifies it right after).
+#
+# The local `dgs-*:latest` images that `k8s/deploy.sh` builds INSIDE minikube are not pulled from a
+# registry and do not match `matchImageReferences`; a real cluster deploys the signed ghcr.io digests.
+# This one needs the network (Rekor, ghcr.io), so it is not part of the offline CI check.
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
+metadata:
+  name: dgs-verify-images
+spec:
+  validationActions: [Deny]
+  webhookConfiguration:
+    timeoutSeconds: 30
+  autogen:
+    podControllers:
+      controllers: [deployments, statefulsets]
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: dgs
+  matchImageReferences:
+    - glob: "ghcr.io/andonigt04/dgs-*"
+  attestors:
+    - name: dgs-ci
+      cosign:
+        keyless:
+          identities:
+            - issuer: https://token.actions.githubusercontent.com
+              subjectRegExp: "^https://github.com/Andonigt04/dgs/.github/workflows/ci.yml@refs/heads/main$"
+        ctlog:
+          url: https://rekor.sigstore.dev
+  validations:
+    - message: "every dgs image from ghcr.io must be signed by the dgs CI workflow on main"
+      expression: "images.containers.map(image, verifyImageSignatures(image, [attestors['dgs-ci']])).all(e, e > 0)"

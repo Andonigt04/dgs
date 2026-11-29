@@ -235,8 +235,7 @@ int main(int argc, char** argv)
             // scenario the original capacity table used and the one interest management cannot help.
             // LOAD_SPREAD_CHUNKS=N puts them across N chunks, kilometres apart, which is what a world
             // normally looks like.
-            const int spread = std::atoi(std::getenv("LOAD_SPREAD_CHUNKS")
-                                         ? std::getenv("LOAD_SPREAD_CHUNKS") : "0");
+            const int spread = std::atoi(DGS::envOr("LOAD_SPREAD_CHUNKS", "0"));
             c.chunkX = spread > 0 ? (int32_t)(50 + (clients.size() % (size_t)spread)) : 50;
             c.x    = 100.0f + 3.0f * (float)clients.size();
             clients.push_back(std::move(c));

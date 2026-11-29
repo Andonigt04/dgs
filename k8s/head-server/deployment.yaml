@@ -10,16 +10,61 @@ spec:
       app: head-server
   template:
     metadata:
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9464"
+        prometheus.io/path: "/metrics"
       labels:
         app: head-server
     spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       serviceAccountName: head-server-sa
       containers:
         - name: head-server
           image: dgs-head-server:latest
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: Never
+          env:
+            # GET /metrics (include/dgs/metrics.h), scraped by k8s/monitoring. Only Prometheus may reach
+            # it (k8s/network/policies.yaml, allow-metrics-scrape).
+            - name: METRICS_PORT
+              value: "9464"
+            # The PLAYER port: what game clients connect to. Server-authenticated TLS with this pod's
+            # certificate (or DGS_PLAYER_TLS_CERT/KEY: a certificate for the PUBLIC name players dial —
+            # the cluster CA's one only carries in-cluster names, and clients check the name).
+            - name: PLAYER_PORT
+              value: "24434"
+            # Mutual TLS, from the cert-manager Secret mounted below (k8s/tls/certificates.yaml).
+            - name: DGS_TLS_CERT
+              value: /etc/dgs/tls/tls.crt
+            - name: DGS_TLS_KEY
+              value: /etc/dgs/tls/tls.key
+            - name: DGS_TLS_CA
+              value: /etc/dgs/tls/ca.crt
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/dgs/tls
+              readOnly: true
+            - name: work
+              mountPath: /var/lib/dgs
           ports:
-            - containerPort: 42424
+            - name: metrics
+              containerPort: 9464
+              protocol: TCP
+            - containerPort: 24424       # node port (mutual TLS)
+            - name: players                # player port (server-auth TLS, player_listener.h)
+              containerPort: 24434
           resources:
             requests:
               cpu: "250m"
@@ -27,3 +72,10 @@ spec:
             limits:
               cpu: "1"
               memory: "512Mi"
+      volumes:
+        - name: tls
+          secret:
+            secretName: head-server-tls
+            defaultMode: 0440   # group-readable: fsGroup 10001 is how the non-root node reads it
+        - name: work
+          emptyDir: {}

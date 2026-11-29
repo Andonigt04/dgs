@@ -40,7 +40,7 @@
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 #include "include/dgs/network.h"
 #include "include/dgs/packet.h"
-#include "views/viewer_state.h"
+#include "include/dgs/observer.h"
 
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -240,7 +240,7 @@ static size_t watch(DGS::UDPSocket& udp, int ms)
     std::string from; int port = 0;
     while (udp.receive(buf, sizeof(buf), from, port) > 0) {}   // drain the past
 
-    DGS::ViewerState st(kChunkM, /*ttlMs*/ 600);
+    DGS::ObserverState st(kChunkM, /*ttlMs*/ 600);
     const uint64_t until = nowMs() + (uint64_t)ms;
     while (nowMs() < until)
     {

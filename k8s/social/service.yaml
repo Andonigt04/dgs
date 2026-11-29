@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: social
+  namespace: dgs
+spec:
+  selector:
+    app: social
+  ports:
+    - name: node
+      port: 24430
+      targetPort: 24430
+    - name: players          # the player port; expose THIS one (LoadBalancer / NodePort), never the node port
+      port: 24440
+      targetPort: 24440

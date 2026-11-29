@@ -44,6 +44,25 @@ if (DGS_TSAN)
     message(STATUS "DGS: ThreadSanitizer ENABLED")
 endif()
 
+# AddressSanitizer + UndefinedBehaviorSanitizer over the WHOLE suite (nodes included: the e2e tests
+# spawn the real binaries, so an overflow inside `zone_node` fails the test that drove it). Separate
+# from TSan because the two cannot share a process. `-fno-sanitize-recover` makes UB fatal: a UBSan
+# report that only prints is a finding nobody reads.
+option(DGS_ASAN "Build with AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
+if (DGS_ASAN)
+    if (DGS_TSAN)
+        message(FATAL_ERROR "DGS_ASAN and DGS_TSAN cannot be combined")
+    endif()
+    add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=undefined
+                        -fno-omit-frame-pointer -g -O1)
+    add_link_options(-fsanitize=address,undefined)
+    message(STATUS "DGS: AddressSanitizer + UBSan ENABLED")
+endif()
+
+# libFuzzer targets for everything that parses bytes from the network before (or without) trusting
+# them: the packet decoders, the TCP framer and the node-auth handshake. Clang only. See tests/fuzz/.
+option(DGS_FUZZ "Build libFuzzer targets (needs Clang)" OFF)
+
 option(HARUKA_USE_IPV6 "Activate network support for IPv6" ON)
 if (HARUKA_USE_IPV6)
     add_compile_definitions(HARUKA_IPV6)
@@ -77,6 +96,10 @@ if (DGS_HAVE_MONGO)
     )
 endif()
 
+add_executable(world_node nodes/world_node.cpp ${COMMON_SRCS})     # the world clock (and, next, the slow world state)
+target_link_libraries(world_node OpenSSL::Crypto)
+add_executable(login_node nodes/login_node.cpp)   # the real front door: accounts (scrypt), sessions, tickets
+target_link_libraries(login_node httplib OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 add_executable(social_node nodes/social_node.cpp ${COMMON_SRCS})   # §3.7 social/account plane (P7)
 target_link_libraries(social_node OpenSSL::Crypto)
 add_executable(validador_node nodes/validador_node.cpp ${COMMON_SRCS})
@@ -118,16 +141,8 @@ install(DIRECTORY include/ DESTINATION external/dgs/include)
 
 if (DGS_BUILD_NODES)
 
-# The viewer needs raylib; its DATA layer (`views/viewer_state.h`) does not, and that is on purpose:
-# the feed is tested headless by `viewer_e2e` whether or not anyone can build a window here.
-find_package(raylib QUIET)
-if(raylib_FOUND OR RAYLIB_FOUND)
-    add_executable(dgs_viewer views/dgs_viewer.cpp ${COMMON_SRCS})
-    target_link_libraries(dgs_viewer raylib Threads::Threads)
-    message(STATUS "DGS: raylib found -> `dgs_viewer` is built")
-else()
-    message(STATUS "DGS: no raylib -> `dgs_viewer` is NOT built (its feed is still tested)")
-endif()
+# The observer feed (include/dgs/observer.h) has no window here: the picture is the engine's
+# `--debug-client` (haruka-cpp). The feed itself is tested headless by `viewer_e2e` and `observer_e2e`.
 
 # TESTS
 add_executable(ping_pong_test tests/ping_pong.cpp ${COMMON_SRCS})
@@ -194,6 +209,34 @@ add_library(stub_rules_actions SHARED tests/stub_rules.cpp)
 target_compile_definitions(stub_rules_actions PRIVATE STUB_WITH_ACTIONS)
 set_target_properties(stub_rules_actions PROPERTIES PREFIX "" SUFFIX ".so")
 
+# `step` stamps the WorldQuery world time into the payload: proves the world clock reaches the module.
+add_library(stub_rules_clock SHARED tests/stub_rules.cpp)
+target_compile_definitions(stub_rules_clock PRIVATE STUB_WITH_STEP)
+set_target_properties(stub_rules_clock PROPERTIES PREFIX "" SUFFIX ".so")
+add_executable(zone_clock_e2e_test tests/zone_clock_e2e.cpp ${COMMON_SRCS})
+
+# Perception (perception.h): ONE wall at x = 50 500 m → same side SEEN, other side < 1 km HEARD, else NONE.
+add_library(stub_rules_perception SHARED tests/stub_rules.cpp)
+target_compile_definitions(stub_rules_perception PRIVATE STUB_WITH_PERCEPTION)
+set_target_properties(stub_rules_perception PROPERTIES PREFIX "" SUFFIX ".so")
+add_executable(perception_e2e_test tests/perception_e2e.cpp ${COMMON_SRCS})
+target_link_libraries(perception_e2e_test Threads::Threads)
+add_executable(perception_test tests/perception_test.cpp ${COMMON_SRCS})
+add_executable(metrics_test tests/metrics_test.cpp)
+add_executable(dns_deadline_test tests/dns_deadline_test.cpp ${COMMON_SRCS})
+add_executable(player_port_e2e_test tests/player_port_e2e.cpp ${COMMON_SRCS})
+add_executable(group_handoff_e2e_test tests/group_handoff_e2e.cpp ${COMMON_SRCS})
+add_executable(login_e2e_test tests/login_e2e.cpp)
+target_link_libraries(login_e2e_test httplib OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+add_executable(identity_e2e_test tests/identity_e2e.cpp ${COMMON_SRCS})
+target_link_libraries(identity_e2e_test Threads::Threads)
+target_link_libraries(group_handoff_e2e_test Threads::Threads)
+target_link_libraries(player_port_e2e_test Threads::Threads)
+target_link_libraries(dns_deadline_test Threads::Threads ${CMAKE_DL_LIBS})
+add_executable(observer_e2e_test tests/observer_e2e.cpp ${COMMON_SRCS})
+target_link_libraries(observer_e2e_test Threads::Threads)
+target_link_libraries(metrics_test Threads::Threads)
+
 add_executable(validator_e2e_test tests/validator_e2e.cpp ${COMMON_SRCS})
 target_link_libraries(validator_e2e_test Threads::Threads)
 
@@ -248,6 +291,10 @@ target_link_libraries(client_handoff_e2e_test httplib::httplib Threads::Threads)
 add_executable(client_world_e2e_test tests/client_world_e2e.cpp src/client.cpp ${COMMON_SRCS})
 target_link_libraries(client_world_e2e_test httplib::httplib Threads::Threads)
 
+add_executable(world_clock_e2e_test tests/world_clock_e2e.cpp ${COMMON_SRCS})
+add_executable(client_clock_e2e_test tests/client_clock_e2e.cpp src/client.cpp ${COMMON_SRCS})
+target_link_libraries(client_clock_e2e_test httplib::httplib Threads::Threads)
+add_executable(malformed_e2e_test tests/malformed_e2e.cpp ${COMMON_SRCS})   # no packet takes a node down
 add_executable(ghost_e2e_test tests/ghost_e2e.cpp ${COMMON_SRCS})
 target_link_libraries(ghost_e2e_test Threads::Threads)
 
@@ -310,6 +357,20 @@ add_test(NAME auth_e2e COMMAND auth_e2e_test $<TARGET_FILE:head_server_node>)
 set_tests_properties(auth_e2e PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
 add_test(NAME socket_framing COMMAND socket_framing_test)
 add_test(NAME wire        COMMAND wire_test)
+add_test(NAME perception  COMMAND perception_test)
+add_test(NAME metrics     COMMAND metrics_test $<TARGET_FILE:zone_node>)
+add_test(NAME dns_deadline COMMAND dns_deadline_test)
+add_test(NAME player_port_e2e COMMAND player_port_e2e_test
+         $<TARGET_FILE:head_server_node> $<TARGET_FILE:world_node> $<TARGET_FILE:social_node>)
+set_tests_properties(player_port_e2e PROPERTIES RUN_SERIAL TRUE TIMEOUT 90)
+add_test(NAME group_handoff_e2e COMMAND group_handoff_e2e_test
+         $<TARGET_FILE:zone_node> $<TARGET_FILE:validador_node> $<TARGET_FILE:stub_rules_actions>)
+set_tests_properties(group_handoff_e2e PROPERTIES RUN_SERIAL TRUE TIMEOUT 90)   # several processes + timed asserts: flaky under -j load (seen in the TLS pass)
+add_test(NAME login_e2e COMMAND login_e2e_test $<TARGET_FILE:login_node>)
+add_test(NAME identity_e2e COMMAND identity_e2e_test $<TARGET_FILE:zone_node>)
+add_test(NAME observer_e2e COMMAND observer_e2e_test $<TARGET_FILE:zone_node>)
+add_test(NAME perception_e2e COMMAND perception_e2e_test
+         $<TARGET_FILE:zone_node> $<TARGET_FILE:stub_rules_perception> $<TARGET_FILE:stub_rules>)
 add_test(NAME robust      COMMAND robust_test)
 add_test(NAME thread_pool COMMAND thread_pool_test)
 add_test(NAME logger      COMMAND logger_test)
@@ -360,6 +421,18 @@ add_test(NAME client_world_e2e COMMAND client_world_e2e_test
          $<TARGET_FILE:head_server_node> $<TARGET_FILE:zone_node>)
 set_tests_properties(client_world_e2e PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
 
+add_test(NAME world_clock_e2e COMMAND world_clock_e2e_test $<TARGET_FILE:world_node>)
+set_tests_properties(world_clock_e2e PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
+add_test(NAME client_clock_e2e COMMAND client_clock_e2e_test $<TARGET_FILE:world_node>)
+add_test(NAME zone_clock_e2e COMMAND zone_clock_e2e_test
+         $<TARGET_FILE:head_server_node> $<TARGET_FILE:zone_node> $<TARGET_FILE:world_node>
+         $<TARGET_FILE:stub_rules_clock>)
+set_tests_properties(zone_clock_e2e PROPERTIES RUN_SERIAL TRUE TIMEOUT 90)
+set_tests_properties(client_clock_e2e PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
+add_test(NAME malformed_e2e COMMAND malformed_e2e_test
+         $<TARGET_FILE:head_server_node> $<TARGET_FILE:validador_node> $<TARGET_FILE:social_node>
+         $<TARGET_FILE:zone_node> $<TARGET_FILE:stub_rules>)
+set_tests_properties(malformed_e2e PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
 add_test(NAME ghost_e2e COMMAND ghost_e2e_test
          $<TARGET_FILE:zone_node> $<TARGET_FILE:stub_rules>)
 add_test(NAME social_e2e COMMAND social_e2e_test $<TARGET_FILE:social_node>)
@@ -381,10 +454,51 @@ if (DGS_HAVE_MONGO)
     set_tests_properties(social_persist_e2e PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
 endif()
 
-# The round trip opens a fixed port (42424): two at once would collide. `RUN_SERIAL` prevents it.
+# The round trip opens a fixed port (24424): two at once would collide. `RUN_SERIAL` prevents it.
 # Both spawn processes that bind fixed ports: in parallel they would collide with each other.
 set_tests_properties(ping_pong validator_e2e zone_e2e reconnect_e2e action_e2e ghost_e2e social_e2e net_degraded zone_policy_e2e head_routing_e2e
                      PROPERTIES RUN_SERIAL TRUE TIMEOUT 180)
 set_tests_properties(wire socket_framing robust thread_pool logger spawn_parity PROPERTIES TIMEOUT 60)
 
 endif() # DGS_BUILD_NODES
+
+if (DGS_FUZZ)
+    if (NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "DGS_FUZZ needs Clang (libFuzzer): -DCMAKE_CXX_COMPILER=clang++")
+    endif()
+    enable_testing()
+
+    # Seeds are generated from the real encoders at build time (see make_seeds.cpp for why they are
+    # not committed).
+    add_executable(fuzz_make_seeds tests/fuzz/make_seeds.cpp ${COMMON_SRCS})
+    set(DGS_FUZZ_CORPUS ${CMAKE_CURRENT_BINARY_DIR}/fuzz-corpus)
+    add_custom_command(OUTPUT ${DGS_FUZZ_CORPUS}/.stamp
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${DGS_FUZZ_CORPUS}/packet ${DGS_FUZZ_CORPUS}/framer ${DGS_FUZZ_CORPUS}/auth
+        COMMAND fuzz_make_seeds ${DGS_FUZZ_CORPUS}/packet ${DGS_FUZZ_CORPUS}/framer ${DGS_FUZZ_CORPUS}/auth
+        COMMAND ${CMAKE_COMMAND} -E touch ${DGS_FUZZ_CORPUS}/.stamp
+        DEPENDS fuzz_make_seeds
+        COMMENT "Generating fuzz seed corpus")
+    add_custom_target(fuzz_seeds ALL DEPENDS ${DGS_FUZZ_CORPUS}/.stamp)
+
+    foreach(t packet framer auth)
+        add_executable(fuzz_${t} tests/fuzz/fuzz_${t}.cpp ${COMMON_SRCS})
+        target_compile_options(fuzz_${t} PRIVATE -fsanitize=fuzzer,address,undefined
+                               -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g -O1)
+        target_link_options(fuzz_${t} PRIVATE -fsanitize=fuzzer,address,undefined)
+        add_dependencies(fuzz_${t} fuzz_seeds)
+        # Short, deterministic smoke run so `ctest` exercises the targets on every build; the long
+        # campaign (10 min per PR) lives in CI (`.github/workflows/security.yml`).
+        add_test(NAME fuzz_${t}_smoke COMMAND fuzz_${t} -seed=1 -runs=20000 -max_len=8192
+                 ${DGS_FUZZ_CORPUS}/${t})
+        set_tests_properties(fuzz_${t}_smoke PROPERTIES TIMEOUT 300)
+    endforeach()
+endif()
+
+# PLAYER PORTS (include/dgs/player_listener.h): head, social_node and world_node open one by default
+# (24434, 24440, 24441). Every test starts with them OFF and the tests that exercise one set their own,
+# in the 21xxx range: tests that start several nodes in parallel would fight over a fixed port.
+# (⚠️ The defaults used to be 424xx, INSIDE Linux's ephemeral range (32768-60999): on a dev machine an
+# outgoing browser connection was holding local port 42434 and every head failed to start — "bind
+# failed". That is why every DGS port moved to 244xx.)
+get_property(_dgs_all_tests DIRECTORY PROPERTY TESTS)
+set_property(TEST ${_dgs_all_tests} APPEND PROPERTY ENVIRONMENT "PLAYER_PORT=0;WORLD_PLAYER_PORT=0;SOCIAL_PLAYER_PORT=0")

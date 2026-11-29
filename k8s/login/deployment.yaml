@@ -1,0 +1,100 @@
+# login_node: the front door (accounts with scrypt hashes, sessions = account uuids, player tickets).
+# ONE replica on purpose: the account store is a file on the PVC below (write-then-rename). Players reach
+# it over HTTPS on 24443 with the player-facing certificate. It holds the cluster's UDP master and the
+# cluster secret, because it ISSUES what zones and the social node then verify.
+# Accounts are created with `kubectl -n dgs exec deploy/login -- login_node --add-user <name>` (password on
+# stdin) unless LOGIN_OPEN_REGISTRATION=1.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: login
+  namespace: dgs
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate          # one writer of the account store
+  selector:
+    matchLabels:
+      app: login
+  template:
+    metadata:
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9464"
+        prometheus.io/path: "/metrics"
+      labels:
+        app: login
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: login
+          image: dgs-login-node:latest
+          imagePullPolicy: Never
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: METRICS_PORT
+              value: "9464"
+            - name: LOGIN_PORT
+              value: "24443"
+            - name: LOGIN_ACCOUNTS
+              value: /var/lib/dgs/accounts.db
+            - name: SOCIAL_PLAYER_PORT
+              value: "24440"
+            # The certificate players verify (a public name in production; see DGS_PLAYER_TLS_CERT).
+            - name: DGS_TLS_CERT
+              value: /etc/dgs/tls/tls.crt
+            - name: DGS_TLS_KEY
+              value: /etc/dgs/tls/tls.key
+            # What it issues, the rest of the cluster verifies — the same secrets the zones and the
+            # social node get (create them once; see k8s/zone-node/deployment.yaml):
+            # - name: DGS_CLUSTER_SECRET   { valueFrom: { secretKeyRef: { name: dgs-cluster, key: secret } } }
+            # - name: DGS_UDP_MASTER       { valueFrom: { secretKeyRef: { name: dgs-udp, key: master } } }
+            # - name: DGS_UDP_KEY          { valueFrom: { secretKeyRef: { name: dgs-udp, key: key } } }
+          ports:
+            - name: metrics
+              containerPort: 9464
+              protocol: TCP
+            - name: https
+              containerPort: 24443
+          readinessProbe:
+            tcpSocket: { port: 24443 }
+          resources:
+            requests: { cpu: "50m", memory: "64Mi" }
+            limits:   { cpu: "1",   memory: "256Mi" }   # scrypt uses 32 MiB per concurrent login
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/dgs/tls
+              readOnly: true
+            - name: accounts
+              mountPath: /var/lib/dgs
+      volumes:
+        - name: tls
+          secret:
+            secretName: login-tls
+            defaultMode: 0440
+        - name: accounts
+          persistentVolumeClaim:
+            claimName: login-accounts
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: login-accounts
+  namespace: dgs
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 64Mi

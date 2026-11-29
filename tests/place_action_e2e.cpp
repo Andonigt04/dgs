@@ -39,6 +39,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <vector>
 
 static int g_pass = 0, g_fail = 0;
 static void check(bool ok, const char* msg)
@@ -70,16 +71,26 @@ static void fakeHead(std::atomic<bool>& ready)
     { timeval ta{}; ta.tv_usec = 200000;
       setsockopt(s.getSocketFD(), SOL_SOCKET, SO_RCVTIMEO, &ta, sizeof(ta)); }
     ready = true;
+    // ⚠️ ONE THREAD PER CONNECTION. This served one connection at a time — accept, then read it until
+    // it closed — and the validator connects first and never closes, so the ZONE's connection was
+    // never accepted. Over plain TCP nobody noticed: the kernel completes a connection from the backlog
+    // on its own and the zone wrote happily into a socket nobody read. Over TLS the handshake needs the
+    // listener INSIDE `accept()`, the zone's timed out ("TLS handshake (connect) failed: no detail"),
+    // and the test went red for a reason that had nothing to do with actions.
+    std::vector<std::thread> conns;
     while (!g_done)
     {
         const int fd = s.accept();
         if (fd < 0) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
-        uint8_t buf[8192];
-        timeval tv{}; tv.tv_usec = 200000;
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        while (!g_done) { const int n = s.receive(fd, buf, sizeof(buf)); if (n == 0) break; }
-        s.closeClient(fd);
+        conns.emplace_back([&s, fd] {
+            uint8_t buf[8192];
+            timeval tv{}; tv.tv_usec = 200000;
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            while (!g_done) { const int n = s.receive(fd, buf, sizeof(buf)); if (n == 0) break; }
+            s.closeClient(fd);
+        });
     }
+    for (auto& t : conns) t.join();
 }
 
 static pid_t spawnValidator(const char* bin, const char* so, const char* verdict)

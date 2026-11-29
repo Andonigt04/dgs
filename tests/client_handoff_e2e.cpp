@@ -31,6 +31,7 @@
 #include "include/dgs/packet.h"
 
 #include <httplib.h>
+#include <memory>
 
 #include <sys/wait.h>
 #include <limits.h>
@@ -73,7 +74,7 @@ static pid_t spawnZone(const char* bin, int udpPort, int xMin, int xMax, const c
     std::freopen("/dev/null", "w", stderr);
     setenv("ZONE_UDP_PORT",      std::to_string(udpPort).c_str(), 1);
     setenv("HEAD_SERVER_HOST",   "127.0.0.1", 1);
-    setenv("HEAD_SERVER_PORT",   "42424", 1);
+    setenv("HEAD_SERVER_PORT",   "24424", 1);
     setenv("VALIDATOR_HOST",     "127.0.0.1", 1);
     setenv("VALIDATOR_TCP_PORT", "21899", 1);
     setenv("SOCIAL_HOST",        "127.0.0.1", 1);
@@ -107,6 +108,7 @@ static pid_t spawnHead(const char* bin)
     if (p != 0) return p;
     std::freopen("/dev/null", "w", stdout);
     std::freopen("/dev/null", "w", stderr);
+    setenv("PLAYER_PORT", "21897", 1);   // the head's player port, which the game client dials
     char tmpl[] = "/tmp/dgs_clihandoff_h_XXXXXX";
     if (const char* d = mkdtemp(tmpl)) { if (chdir(d) != 0) {} }
     execl(bin, bin, (char*)nullptr);
@@ -156,7 +158,14 @@ int main(int argc, char** argv)
     const char* headBin = realpath(headArg, ah) ? ah : headArg;
     const char* zoneBin = realpath(zoneArg, az) ? az : zoneArg;
 
-    httplib::Server api;
+    // The client logs in over HTTPS whenever it has a CA (the CI's TLS job sets DGS_TLS_*): then the fake
+    // login must speak HTTPS too, with the node certificate (its SAN carries 127.0.0.1).
+    const char* tlsCert = std::getenv("DGS_TLS_CERT");
+    const char* tlsKey  = std::getenv("DGS_TLS_KEY");
+    std::unique_ptr<httplib::Server> apiPtr = (tlsCert && tlsKey && *tlsCert && *tlsKey)
+        ? std::unique_ptr<httplib::Server>(new httplib::SSLServer(tlsCert, tlsKey))
+        : std::unique_ptr<httplib::Server>(new httplib::Server());
+    httplib::Server& api = *apiPtr;
     api.Post("/api/auth/login", [](const httplib::Request&, httplib::Response& res) {
         res.set_content(R"({"token":"t"})", "application/json");
     });
@@ -175,7 +184,7 @@ int main(int argc, char** argv)
     std::this_thread::sleep_for(std::chrono::milliseconds(2500));
 
     DGS::Client client;
-    const bool up = client.connect("127.0.0.1", 42424, "u", "p", "127.0.0.1", kApiPort);
+    const bool up = client.connect("127.0.0.1", 21897, "u", "p", "127.0.0.1", kApiPort);   // the head's PLAYER port (PLAYER_PORT)
     check(up, "the real client logs in and is routed to a zone");
 
     if (up)

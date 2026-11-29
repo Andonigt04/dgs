@@ -27,11 +27,11 @@ resource "kubernetes_deployment" "validador" {
           image = "dgs-validador-node:latest"
           image_pull_policy = "IfNotPresent"
           port {
-            container_port = 42427
+            container_port = 24427
             protocol       = "UDP"
           }
           port {
-            container_port = 42428
+            container_port = 24428
           }
           env {
             name  = "HEAD_SERVER_HOST"
@@ -39,7 +39,7 @@ resource "kubernetes_deployment" "validador" {
           }
           env {
             name  = "HEAD_SERVER_PORT"
-            value = "42424"
+            value = "24424"
           }
           env {
             name  = "PERSISTENCE_HOST"
@@ -47,15 +47,15 @@ resource "kubernetes_deployment" "validador" {
           }
           env {
             name  = "PERSISTENCE_PORT"
-            value = "42429"
+            value = "24429"
           }
           env {
             name  = "VALIDADOR_UDP_PORT"
-            value = "42427"
+            value = "24427"
           }
           env {
             name  = "VALIDADOR_TCP_PORT"
-            value = "42428"
+            value = "24428"
           }
           resources {
             requests = { cpu = "100m", memory = "128Mi" }

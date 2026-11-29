@@ -36,7 +36,24 @@ namespace DGS
         uint32_t seed;              // world seed (deriveWorldParams)
         float    reliefStrength;    // scene parameter
         int32_t  profile;           // 0 terran · 1 moon · 2 gas
-        // F1+: getEntity(uuid), world clock (tides/wind)…
+        // THE WORLD CLOCK (world_node, include/dgs/world_clock.h), refreshed by the host before every
+        // call. Everything the world decides as a function of time — tides, the sea state, the slow
+        // weather — must read THIS, so every zone, validator and client evaluates it at the same time.
+        // `worldTimeValid == 0`: no world node has answered yet, and the module must not decide
+        // anything time-dependent (a wrong world time is worse than none).
+        //
+        // ⚠️ APPENDED, not inserted, and the ABI number is NOT bumped on purpose: a module built against
+        // the previous header reads only the prefix and keeps loading (bumping it would make every zone
+        // refuse the game's current module until the engine is rebuilt). A module that READS these
+        // fields needs a host from this version on — host and module ship from the same tree.
+        int64_t  worldTimeMs;
+        double   worldRate;
+        uint8_t  worldTimeValid;
+        // From world_node's PKT_WORLD_INFO (with seed/profile/relief/planet above): the weather's
+        // time scale (WeatherSystem::setTimeScale) and the description's version (0 = none received).
+        double   weatherTimeScale;
+        uint64_t worldInfoVersion;
+        // F1+: getEntity(uuid)…
     };
 
     // One movement sample to validate: the NEW reported state vs the last known point.
@@ -61,6 +78,10 @@ namespace DGS
         ACT_PLACE    = 5,   // PLACE a building piece (payload: PlaceAction, see below)
         ACT_MOVE     = 6,   // MOVE an existing world object (drag a table — NOT walking)
         ACT_DROP     = 7,   // an item LEAVES an inventory and becomes a world object
+        ACT_JOIN     = 8,   // JOIN `target` with another entity (payload: its uuid, u32) — a hitch (group.h)
+        ACT_SPLIT    = 9,   // break that joint (payload: the other uuid; empty = all of target's joints)
+        ACT_CONTROL  = 10,  // take the controls of world object `target` and its group (driving)
+        ACT_RELEASE  = 11,  // let go of them
         ACT__COUNT
     };
 

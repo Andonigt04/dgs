@@ -8,9 +8,9 @@ spec:
     app: validador
   ports:
     - name: udp
-      port: 42427
-      targetPort: 42427
+      port: 24427
+      targetPort: 24427
       protocol: UDP
     - name: tcp
-      port: 42428
-      targetPort: 42428
+      port: 24428
+      targetPort: 24428

@@ -1,0 +1,70 @@
+# The monitoring namespace is default-deny too, then exactly:
+#   prometheus → dgs pods :9464 (scrape), kube-apiserver (pod discovery), DNS
+#   grafana    → prometheus :9090, DNS
+#   prometheus ← grafana :9090
+#   grafana    ← :3000 (reached with `kubectl port-forward`; there is no Ingress)
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: dgs-monitoring
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: dgs-monitoring
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: prometheus
+  namespace: dgs-monitoring
+spec:
+  podSelector:
+    matchLabels: { app: prometheus }
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { app: grafana }
+      ports: [{ protocol: TCP, port: 9090 }]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: dgs
+      ports: [{ protocol: TCP, port: 9464 }]
+    - ports: [{ protocol: TCP, port: 443 }, { protocol: TCP, port: 6443 }]   # kube-apiserver (discovery)
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: grafana
+  namespace: dgs-monitoring
+spec:
+  podSelector:
+    matchLabels: { app: grafana }
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - ports: [{ protocol: TCP, port: 3000 }]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: { app: prometheus }
+      ports: [{ protocol: TCP, port: 9090 }]

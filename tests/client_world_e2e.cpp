@@ -28,8 +28,11 @@
 #include "include/dgs/packet.h"
 
 #include <httplib.h>
+#include <memory>
 
 #include <openssl/hmac.h>
+#include <openssl/rand.h>
+#include <openssl/evp.h>
 #include <openssl/sha.h>
 
 #include <sys/wait.h>
@@ -94,6 +97,30 @@ static std::string sessionKeyHex(uint32_t session)
     return len == 32 ? toHex(out, 32) : std::string();
 }
 
+/// Seals `data` AS `session` (the DGS UDP format: session(4) || nonce(12) || ciphertext || tag(16), the
+/// session bound in as AAD). The stand-in players need it: since the zone binds every uplink to the
+/// session that sealed it, each one must speak with ITS OWN key, as a real player would.
+static std::vector<uint8_t> sealAs(uint32_t session, const uint8_t* data, size_t n)
+{
+    unsigned char mk[32], key[32]; unsigned int len = 0;
+    SHA256((const unsigned char*)kMasterPass, std::strlen(kMasterPass), mk);
+    HMAC(EVP_sha256(), mk, 32, (const unsigned char*)&session, sizeof(session), key, &len);
+    std::vector<uint8_t> out(4 + 12 + n + 16);
+    std::memcpy(out.data(), &session, 4);
+    RAND_bytes(out.data() + 4, 12);
+    EVP_CIPHER_CTX* c = EVP_CIPHER_CTX_new();
+    int l = 0;
+    EVP_EncryptInit_ex(c, EVP_aes_256_gcm(), nullptr, nullptr, nullptr);
+    EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr);
+    EVP_EncryptInit_ex(c, nullptr, nullptr, key, out.data() + 4);
+    EVP_EncryptUpdate(c, nullptr, &l, out.data(), 4);
+    EVP_EncryptUpdate(c, out.data() + 16, &l, data, (int)n);
+    EVP_EncryptFinal_ex(c, out.data() + 16 + l, &l);
+    EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_GET_TAG, 16, out.data() + 16 + n);
+    EVP_CIPHER_CTX_free(c);
+    return out;
+}
+
 static pid_t spawnZone(const char* bin)
 {
     std::fflush(stdout);   // see the note in persistence_e2e: fork duplicates an unflushed buffer
@@ -103,7 +130,7 @@ static pid_t spawnZone(const char* bin)
     std::freopen("/dev/null", "w", stderr);
     setenv("ZONE_UDP_PORT",      std::to_string(kZoneUdp).c_str(), 1);
     setenv("HEAD_SERVER_HOST",   "127.0.0.1", 1);
-    setenv("HEAD_SERVER_PORT",   "42424", 1);
+    setenv("HEAD_SERVER_PORT",   "24424", 1);
     setenv("VALIDATOR_HOST",     "127.0.0.1", 1);
     setenv("VALIDATOR_TCP_PORT", "21889", 1);
     setenv("SOCIAL_HOST",        "127.0.0.1", 1);
@@ -139,6 +166,7 @@ static pid_t spawnHead(const char* bin)
     if (p != 0) return p;
     std::freopen("/dev/null", "w", stdout);
     std::freopen("/dev/null", "w", stderr);
+    setenv("PLAYER_PORT", "21887", 1);   // the head's player port, which the game client dials
     char tmpl[] = "/tmp/dgs_cliworld_h_XXXXXX";
     if (const char* d = mkdtemp(tmpl)) { if (chdir(d) != 0) {} }
     execl(bin, bin, (char*)nullptr);
@@ -148,10 +176,10 @@ static pid_t spawnHead(const char* bin)
 /// Another player, driven the way `fill_world` drives one: a plain UDP socket sending transforms at
 /// the zone's front door. Not a `DGS::Client`, on purpose — the subject is what OUR client RECEIVES,
 /// and a second client would double the thing under test.
-/// ⚠️ THE EXTRAS SEAL WITH WHATEVER THIS PROCESS HOLDS, which after the login is the session the API
-/// issued — they share the client's process, so they share its keys. That is fine here: they are
-/// stand-ins for other players and the subject is what OUR client RECEIVES, not how they authenticated.
-/// The zone opens them either way, because it holds the master.
+/// ⚠️ EACH EXTRA SEALS AS ITSELF (`sealAs`). They used to seal with whatever this process held — the
+/// client's own session — while claiming other uuids, and the zone took it. That was the impersonation
+/// hole the zone now closes (a datagram speaks only for the session that sealed it), so a stand-in
+/// player has to do what a real one does: speak with its own session key.
 struct Extra
 {
     DGS::UDPSocket sock;
@@ -184,7 +212,8 @@ struct Extra
         e.stats.speed[0] = 200.0f;   // S1 is not the subject here: never let it reject a step
         e.stats.health   = 90.0f;
         DGS::Packet p; p.pack(e);
-        sock.send("127.0.0.1", kZoneUdp, p.getRawData(), p.getSize());
+        const std::vector<uint8_t> sealed = sealAs(uuid, p.getRawData(), p.getSize());
+        sock.sendRaw("127.0.0.1", kZoneUdp, sealed.data(), sealed.size());
         x += step;
     }
 };
@@ -198,12 +227,21 @@ int main(int argc, char** argv)
     const char* headBin = realpath(headArg, ah) ? ah : headArg;
     const char* zoneBin = realpath(zoneArg, az) ? az : zoneArg;
 
-    httplib::Server api;
+    // The client logs in over HTTPS whenever it has a CA (the CI's TLS job sets DGS_TLS_*): then the fake
+    // login must speak HTTPS too, with the node certificate (its SAN carries 127.0.0.1).
+    const char* tlsCert = std::getenv("DGS_TLS_CERT");
+    const char* tlsKey  = std::getenv("DGS_TLS_KEY");
+    std::unique_ptr<httplib::Server> apiPtr = (tlsCert && tlsKey && *tlsCert && *tlsKey)
+        ? std::unique_ptr<httplib::Server>(new httplib::SSLServer(tlsCert, tlsKey))
+        : std::unique_ptr<httplib::Server>(new httplib::Server());
+    httplib::Server& api = *apiPtr;
     api.Post("/api/auth/login", [](const httplib::Request&, httplib::Response& res) {
         // The two keys a player needs: the GROUP key to open the zone's broadcast, and their own
         // session key to seal what they send. Neither is in this process's environment.
         const std::string body =
-            std::string(R"({"token":"t","session":1,"udpKey":")") + sessionKeyHex(1) +
+            // The session IS the player's uuid (as login_node issues it): the zone accepts our updates
+            // only for the uuid of the session that sealed them.
+            std::string(R"({"token":"t","session":)") + std::to_string(kMe) + R"(,"udpKey":")" + sessionKeyHex(kMe) +
             R"(","groupKey":")" + groupKeyHex() + R"("})";
         res.set_content(body, "application/json");
     });
@@ -218,7 +256,7 @@ int main(int argc, char** argv)
     std::this_thread::sleep_for(std::chrono::milliseconds(2500));
 
     DGS::Client client;
-    const bool up = client.connect("127.0.0.1", 42424, "u", "p", "127.0.0.1", kApiPort);
+    const bool up = client.connect("127.0.0.1", 21887, "u", "p", "127.0.0.1", kApiPort);   // the head's PLAYER port (PLAYER_PORT)
     check(up, "the real client logs in and is routed to a zone");
 
     std::set<uint32_t> seen;

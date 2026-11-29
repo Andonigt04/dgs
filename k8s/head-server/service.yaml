@@ -7,5 +7,9 @@ spec:
   selector:
     app: head-server
   ports:
-    - port: 42424
-      targetPort: 42424
+    - name: node
+      port: 24424
+      targetPort: 24424
+    - name: players          # the player port; expose THIS one (LoadBalancer / NodePort), never the node port
+      port: 24434
+      targetPort: 24434

@@ -1,0 +1,80 @@
+# STRESS — the maximum number of players a real cluster holds while every one of them keeps changing
+# zone (tools/stress/stress_cluster.py). Heavy, so not on every push: on demand (choose the ceiling),
+# nightly, and on pushes to main. It fails only on CORRECTNESS (a node died, entities lost, no handoff);
+# reaching the capacity ceiling is the result, reported in the job summary.
+name: stress
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_players:
+        description: "ramp up to this many players (doubling from 128)"
+        default: "4096"
+      seconds:
+        description: "seconds per stage"
+        default: "25"
+      zones:
+        description: "zones in a row (each one chunk of 100 m: a border every 100 m)"
+        default: "4"
+  schedule:
+    - cron: "17 3 * * *"
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stress-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  stress:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Everybody sees everybody: where the N×M egress wall is.
+          - scenario: worst-case
+            zones_default: "4"
+            width: "1"
+            interest: "0"
+          # What a game gets: a wider world (8 zones × 2 chunks = 1.6 km) and a 200 m interest radius.
+          - scenario: realistic
+            zones_default: "8"
+            width: "2"
+            interest: "200"
+    name: stress (${{ matrix.scenario }})
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ libssl-dev
+      - name: Build (Release, no Mongo needed)
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target head_server_node zone_node validador_node world_node fill_world stub_rules
+      - name: Raise limits (thousands of UDP sockets in one generator)
+        run: |
+          ulimit -n 65536 || true
+          sudo sysctl -w net.core.rmem_max=26214400 net.core.wmem_max=26214400 net.core.rmem_default=1048576 || true
+      - name: Ramp players across zones
+        env:
+          MAX_PLAYERS: ${{ github.event.inputs.max_players || '4096' }}
+          SECONDS_PER_STAGE: ${{ github.event.inputs.seconds || '25' }}
+          ZONES: ${{ github.event.inputs.zones || matrix.zones_default }}
+        run: |
+          ulimit -n 65536
+          python3 tools/stress/stress_cluster.py --build build --out /tmp/dgs-stress \
+            --max-players "$MAX_PLAYERS" --seconds "$SECONDS_PER_STAGE" --zones "$ZONES" \
+            --width "${{ matrix.width }}" --interest-radius "${{ matrix.interest }}"
+      - name: Logs and results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dgs-stress-${{ matrix.scenario }}
+          path: /tmp/dgs-stress
+          retention-days: 14

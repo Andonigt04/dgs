@@ -23,7 +23,7 @@ int main()
     // 1) Env parity: same range, same port → the env is identical and complete. It is so by
     //    CONSTRUCTION (a single generator), but we assert it so a refactor cannot break it.
     std::vector<std::string> env = DGS::Orchestrator::zoneSpawnEnv(
-        0, 50, 0, 50, 0, 50, 42426, "head-server", "42424", "10.0.0.7");
+        0, 50, 0, 50, 0, 50, 24426, "head-server", "24424", "10.0.0.7");
 
     std::set<std::string> asSet(env.begin(), env.end());
     CHECK(asSet.size() == env.size(), "env has no duplicates");
@@ -35,14 +35,14 @@ int main()
     CHECK(asSet.count("CHUNK_X_MIN=0") && asSet.count("CHUNK_X_MAX=50"), "X range in env");
     CHECK(asSet.count("CHUNK_Y_MIN=0") && asSet.count("CHUNK_Y_MAX=50"), "Y range in env");
     CHECK(asSet.count("CHUNK_Z_MIN=0") && asSet.count("CHUNK_Z_MAX=50"), "Z range in env");
-    CHECK(asSet.count("ZONE_UDP_PORT=42426"), "the replica's UDP port in env");
+    CHECK(asSet.count("ZONE_UDP_PORT=24426"), "the replica's UDP port in env");
     CHECK(asSet.count("HEAD_SERVER_HOST=head-server"), "head host in env");
-    CHECK(asSet.count("HEAD_SERVER_PORT=42424"), "head port in env");
+    CHECK(asSet.count("HEAD_SERVER_PORT=24424"), "head port in env");
     CHECK(asSet.count("MY_POD_IP=10.0.0.7"), "the pod's IP in env");
 
     // Determinism: the same call produces the same env (parity between 2 nodes of the same range).
     std::vector<std::string> env2 = DGS::Orchestrator::zoneSpawnEnv(
-        0, 50, 0, 50, 0, 50, 42426, "head-server", "42424", "10.0.0.7");
+        0, 50, 0, 50, 0, 50, 24426, "head-server", "24424", "10.0.0.7");
     CHECK(env == env2, "env is deterministic");
 
     // 2) Backend resolution from the environment.

@@ -103,11 +103,11 @@ namespace DGS
         // descartaba al otro como si fuera su propio eco, porque el filtro de "ese soy yo" compara
         // contra ese mismo numero. Dos jugadores conectados no podian verse por construccion.
         //
-        // El login ya reparte un numero distinto por sesion; esto solo lo guarda para que alguien
-        // pueda usarlo. NO es una identidad de cuenta: cambia en cada login, asi que lo que persista
-        // con este uuid no se reconoce en la siguiente sesion. Eso lo arregla un login de verdad
-        // devolviendo un id de cuenta estable, no este campo.
+        // Con el login de verdad (login_node) este numero ES la identidad de la CUENTA: estable entre
+        // sesiones, y lo que la zona exige a cada datagrama (solo hablas por ti mismo). El ticket es lo
+        // mismo para los puertos TCP de jugadores (el chat): se presenta al conectar al social.
         if (session != 0) m_session = session;
+        m_ticket = jsonString(body, "ticket");
 
         if (session != 0 && !key.empty())
         {
@@ -121,9 +121,39 @@ namespace DGS
 
     bool Client::connect(const std::string& headHost, int headPort, const std::string& username, const std::string& password, const std::string& apiHost,  int apiPort)
     {
-        httplib::Client api(apiHost + ":" + std::to_string(apiPort));
-        std::string body = R"({"email":")" + username + R"(","password":")" + password + R"("})";
-        auto res = api.Post("/api/auth/login", body, "application/json");
+        // ⚠️ THE PASSWORD WENT OVER PLAIN HTTP, and the body was built by gluing strings: a quote in
+        // the password broke the JSON (or added fields). Now the strings are escaped, and with a CA to
+        // verify the login against (DGS_PLAYER_TLS_CA, else DGS_TLS_CA) it is HTTPS with the server's
+        // certificate and NAME checked. Without a CA it says plainly that it is sending in clear.
+        auto esc = [](const std::string& in) {
+            std::string o;
+            for (char c : in) {
+                if (c == '"' || c == '\\') { o += '\\'; o += c; }
+                else if ((unsigned char)c < 0x20) { char b[8]; std::snprintf(b, sizeof b, "\\u%04x", c); o += b; }
+                else o += c;
+            }
+            return o;
+        };
+        const std::string body = "{\"email\":\"" + esc(username) + "\",\"password\":\"" + esc(password) + "\"}";
+        const char* ca = std::getenv("DGS_PLAYER_TLS_CA");
+        if (!ca || !*ca) ca = std::getenv("DGS_TLS_CA");
+        httplib::Result res;
+        if (ca && *ca)
+        {
+            httplib::SSLClient api(apiHost, apiPort);
+            api.set_ca_cert_path(ca);
+            api.enable_server_certificate_verification(true);
+            api.set_connection_timeout(5, 0);
+            res = api.Post("/api/auth/login", body, "application/json");
+        }
+        else
+        {
+            std::cerr << "[Client] ⚠ no CA (DGS_PLAYER_TLS_CA): logging in over PLAIN HTTP -- the password "
+                         "travels in clear (dev clusters only)" << std::endl;
+            httplib::Client api(apiHost, apiPort);
+            api.set_connection_timeout(5, 0);
+            res = api.Post("/api/auth/login", body, "application/json");
+        }
 
         if (!res || res->status != 200)
         {
@@ -142,6 +172,9 @@ namespace DGS
         // a login demanding them.
         applyLoginKeys(res->body);
 
+        // The head's PLAYER port (PLAYER_PORT, 24434): with TLS the client verifies the head against
+        // DGS_PLAYER_TLS_CA / DGS_TLS_CA and presents no certificate (players log in at the API).
+        m_tcp.setPlayerFacing(true);
         if (!m_tcp.connect(headHost, headPort))
         {
             std::cerr << "[Client] Failed to connect to HeadServer" << std::endl;
@@ -185,10 +218,19 @@ namespace DGS
         }
         if (m_socialPort == 0)
         {
-            const char* pt = std::getenv("SOCIAL_TCP_PORT");
-            m_socialPort = (pt && *pt) ? std::atoi(pt) : 42430;
+            // The social node's PLAYER port (SOCIAL_PLAYER_PORT): chat only, server-authenticated TLS.
+            // Usually handed out by the login API; this is the fallback.
+            const char* pt = std::getenv("SOCIAL_PLAYER_PORT");
+            m_socialPort = (pt && *pt) ? std::atoi(pt) : 24440;
         }
+        m_social.setPlayerFacing(true);
         m_socialUp = m_social.connect(m_socialHost, m_socialPort, 2000);
+        if (m_socialUp && !m_ticket.empty())
+        {
+            // WHO this connection is (ticket.h): without it the social node will not carry our chat.
+            Packet pa; packPlayerAuth(pa, m_ticket);
+            m_social.send(m_social.getSocketFD(), pa.getRawData(), pa.getSize());
+        }
         if (m_socialUp)
         {
             struct timeval stv { 0, 200000 };
@@ -209,9 +251,17 @@ namespace DGS
         m_recvThread = std::thread(&Client::recvLoop, this);
         m_udpThread  = std::thread(&Client::udpLoop,  this);
         if (m_socialUp) m_socialThread = std::thread(&Client::socialLoop, this);
+        startWorldClock(DGS::envOr("WORLD_HOST", headHost.c_str()), std::atoi(DGS::envOr("WORLD_PLAYER_PORT", "24441")));
 
         return true;
     }
+
+    void Client::startWorldClock(const std::string& host, int port)
+    {
+        m_world.setPlayerFacing(true);   // the world node's PLAYER port: a game has no node certificate
+        m_world.start(host, port, "Client");
+    }
+    void Client::stopWorldClock() { m_world.stop(); }
 
     void Client::disconnect()
     {
@@ -222,6 +272,7 @@ namespace DGS
             m_udpThread.join();
         if (m_socialThread.joinable())
             m_socialThread.join();
+        stopWorldClock();
     }
 
     /// @return whether the head actually named a zone.
@@ -464,6 +515,18 @@ namespace DGS
         return std::move(m_incomingGhosts);
     }
 
+    std::vector<SoundPoint> Client::soundPoints()
+    {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        return m_soundPoints;
+    }
+
+    std::vector<uint32_t> Client::pollGone()
+    {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        return std::move(m_gone);
+    }
+
     std::vector<ChatMessage> Client::pollChats()
     {
         std::lock_guard<std::mutex> lk(m_mtx);
@@ -619,6 +682,24 @@ namespace DGS
                             ++m_stats.zoneRttSamples;
                             break;
                         }
+                    break;
+                }
+                case PKT_SOUND_POINTS:
+                {
+                    std::vector<SoundPoint> pts;
+                    if (unpackSoundPoints(p, pts)) m_soundPoints = std::move(pts);   // replaces the set
+                    break;
+                }
+                case PKT_ENTITY_GONE:
+                {
+                    std::vector<uint32_t> ids;
+                    if (!unpackEntityGone(p, ids)) break;
+                    for (uint32_t u : ids) if (m_gone.size() < kMaxQueued) m_gone.push_back(u);
+                    // A frame of it may still be queued from earlier in this same poll interval: drop
+                    // it, or the game would re-create what it was just told to remove.
+                    m_incomingEntities.erase(std::remove_if(m_incomingEntities.begin(), m_incomingEntities.end(),
+                        [&](const EntityTransfer& e) { return std::find(ids.begin(), ids.end(), e.uuid) != ids.end(); }),
+                        m_incomingEntities.end());
                     break;
                 }
                 default: break;   // the zone sends nothing else on this plane today

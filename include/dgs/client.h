@@ -4,6 +4,9 @@
 #include "include/dgs/types.h"
 #include "include/dgs/network.h"
 #include "include/dgs/packet.h"
+#include "include/dgs/world_clock.h"
+#include "include/dgs/perception.h"
+#include "include/dgs/ticket.h"
 
 #include <string>
 #include <vector>
@@ -95,6 +98,13 @@ namespace DGS
         std::vector<GhostDelta>     pollGhosts();
         std::vector<ChatMessage>    pollChats();
 
+        /// PERCEPTION (perception.h). What the character only HEARS: anonymous points (cell centre +
+        /// loudness), the latest whole set — no uuid, no type, by design. Empty = silence.
+        std::vector<SoundPoint>     soundPoints();
+        /// Uuids the zone stopped sending because this character no longer perceives them: remove
+        /// them NOW (waiting for them to expire leaves them frozen where they were last seen).
+        std::vector<uint32_t>       pollGone();
+
         bool isConnected() const { return m_running.load(); }
 
         /// Is there a zone serving where this player is?
@@ -124,14 +134,41 @@ namespace DGS
         /// identidad de cuenta: cambia en cada login.
         uint32_t sessionId() const { return m_session; }
 
-        bool   hasWorldTime() const { return m_haveWorldTime; }
+        /// THE WORLD CLOCK comes from `world_node` (include/dgs/world_clock.h): synchronised
+        /// continuously, corrected for the round trip, and told at once when the rate changes. The
+        /// login's one-shot anchor above is only a STAND-IN until the first sample arrives — it is never
+        /// corrected afterwards and cannot learn of a rate change, so it must not compete with the node.
+        bool   hasWorldTime() const { return m_world.snapshot().valid() || m_haveWorldTime; }
         double worldTimeSeconds() const
         {
+            {
+                const WorldClock k = m_world.snapshot();
+                if (k.valid()) return (double)k.nowWorldMs() / 1000.0;
+            }
             if (!m_haveWorldTime) return 0.0;
             const double elapsed = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - m_worldAnchor).count();
             return m_worldAtLogin + elapsed * m_worldScale;
         }
+        /// Is the time coming from `world_node` (not the login stand-in)?
+        bool worldClockSynced() const { return m_world.snapshot().valid(); }
+        /// The world's description from `world_node` (seed, planet, weather time scale) — the INPUTS the
+        /// engine's pure functions (terrain, WeatherSystem, tides) must be fed so that this client sees
+        /// the same world as every zone. `version == 0` until the node has sent it.
+        WorldInfo worldInfo() const { return m_world.info(); }
+        double worldRate() const
+        {
+            const WorldClock k = m_world.snapshot();
+            return k.valid() ? k.rate() : m_worldScale;
+        }
+
+        /// Follows `world_node` at host:port on a thread of its own. `connect` calls it with
+        /// WORLD_HOST (default: the head's host) / WORLD_PLAYER_PORT (24441, the world node's PLAYER port);
+        /// callable on its own too.
+        /// Never blocks: a world node that is down is retried with backoff, and the last segment keeps
+        /// being extrapolated meanwhile.
+        void startWorldClock(const std::string& host, int port);
+        void stopWorldClock();
 
         /// Where that zone is, for a log line or an overlay. Empty when `hasZone()` is false.
         std::string zoneEndpoint() const
@@ -185,6 +222,7 @@ namespace DGS
         std::vector<ActionAck>                m_actionAcks;           // ver pollActionResults()
         uint32_t                              m_nextActionId  = 1;    // correlacion cliente<->respuesta
         uint32_t                              m_session       = 0;   // ver sessionId()
+        std::string                           m_ticket;              // login ticket for TCP player ports (ticket.h)
         bool                                  m_headAnswered  = false;
 
         bool                                  m_haveWorldTime = false;
@@ -235,12 +273,15 @@ namespace DGS
         // received 316 datagrams. The datagrams were arriving; nobody read them.
         std::thread       m_udpThread;
         std::thread       m_socialThread;
+        WorldClockFollower m_world;          // see startWorldClock
         std::mutex        m_mtx;
         std::atomic<bool> m_running{ false };
 
         std::vector<EntityTransfer> m_incomingEntities;
         std::vector<GhostDelta>     m_incomingGhosts;
         std::vector<ChatMessage>    m_incomingChats;
+        std::vector<SoundPoint>     m_soundPoints;
+        std::vector<uint32_t>       m_gone;
 
         // ⚠️ ONE READER PER SOCKET. `queryZone` used to read `m_tcp` directly while `recvLoop` was
         // reading the very same descriptor from another thread. Two consequences, and the second is

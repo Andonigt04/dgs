@@ -143,12 +143,12 @@ static void fakeSimple(int port, std::atomic<bool>& ready)
 /// Sends the entity over UDP like a client: the RAW struct. Each uuid is sent ONCE, at a different
 /// position: that way there is no prior baseline and the S1 filter never comes into play — what is
 /// tested here is the per-zone distribution, not movement validation.
-static void sendEntity(DGS::UDPSocket& udp, uint32_t uuid, int cx, int cy, int cz)
+static void sendEntity(DGS::UDPSocket& udp, uint32_t uuid, int cx, int cy, int cz, float x = 10.0f)
 {
     DGS::EntityTransfer e{};
     e.uuid   = uuid;
     e.chunkX = cx; e.chunkY = cy; e.chunkZ = cz;
-    e.pos[0] = 10.0f; e.pos[1] = 0.0f; e.pos[2] = 0.0f;
+    e.pos[0] = x; e.pos[1] = 0.0f; e.pos[2] = 0.0f;
     e.stats.speed[0] = 5.0f;
     DGS::Packet p; p.pack(e);
     udp.send("127.0.0.1", kZoneUdp, p.getRawData(), p.getSize());
@@ -196,6 +196,7 @@ int main(int argc, char** argv)
         setenv("CHUNK_Y_MIN", "0", 1); setenv("CHUNK_Y_MAX", "100", 1);
         setenv("CHUNK_Z_MIN", "0", 1); setenv("CHUNK_Z_MAX", "100", 1);
         setenv("GHOST_THRESHOLD", "1", 1);
+        setenv("CLIENT_MAX_SPEED_MPS", "1000000", 1);   // the step across the border is not what S1 is tested on here
         setenv("GAME_MODULE_SO", stubPath, 1);
         char tmpl[] = "/tmp/dgs_ghost_XXXXXX";
         if (const char* d = mkdtemp(tmpl)) { if (chdir(d) != 0) {} }
@@ -213,8 +214,12 @@ int main(int argc, char** argv)
         sendEntity(udp, kCentre, 50, 50, 50);
         // (2) On the BORDER (x >= xMax-1): a ghost.
         sendEntity(udp, kBorder, 99, 50, 50);
-        // (3) OUTSIDE: authority handoff.
-        sendEntity(udp, kOutside, 150, 50, 50);
+        // (3) OUTSIDE: authority handoff. The entity is the zone's FIRST (inside, at the very edge) and
+        // then steps out — a zone hands off what it HAS; an entity that was never here and reports from
+        // outside is not adopted (zone_node: no re-adoption, the stress test's 6-handoffs-per-crossing).
+        sendEntity(udp, kOutside, 100, 50, 50, 995.0f);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        sendEntity(udp, kOutside, 101, 50, 50, 1.0f);   // 6 m further: across the border
 
         check(waitFor(g_ghostBorder, 1, 5000),
               "an entity on the border (99 of 0..100) produces a GHOST for the neighbouring zone");

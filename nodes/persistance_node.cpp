@@ -1,4 +1,6 @@
+#include "include/dgs/metrics.h"
 #include "include/dgs/network.h"
+#include "include/dgs/event_loop.h"
 #include "include/dgs/packet.h"
 #include "include/dgs/auth.h"
 #include "include/dgs/logger.h"
@@ -388,24 +390,25 @@ int main()
     // 6 s; ordinary parent -> exit 141 (128 + SIGPIPE) within seconds of the head closing.
     // A closed peer is an ordinary event: `send` returns EPIPE and the reconnect paths handle it.
     std::signal(SIGPIPE, SIG_IGN);
+    DGS::Metrics::init("persistence");   // GET /metrics when METRICS_PORT is set (metrics.h)
     mongocxx::instance instance{};
-    const char* mongoUri = std::getenv("MONGO_URI") ? std::getenv("MONGO_URI") : "mongodb://mongodb:27017";
+    const char* mongoUri = DGS::envOr("MONGO_URI", "mongodb://mongodb:27017");
     mongocxx::client   client{mongocxx::uri{mongoUri}};
 
     // The database name is configurable so a test (or a second deployment) can work against its own
     // data instead of the operator's. It used to be hardcoded, which made an end-to-end test either
     // impossible or destructive.
-    const char* mongoDb = std::getenv("MONGO_DB") ? std::getenv("MONGO_DB") : "dgs_persistance";
+    const char* mongoDb = DGS::envOr("MONGO_DB", "dgs_persistance");
     auto db       = client[mongoDb];
     auto entities = db["entities"];
 
     DGS::Logger logger("persistence_log.csv");
     DGS::TCPSocket tcpSocket;
 
-    const int persPort = std::atoi(std::getenv("PERSISTENCE_PORT") ? std::getenv("PERSISTENCE_PORT") : "42429");
+    const int persPort = std::atoi(DGS::envOr("PERSISTENCE_PORT", "24429"));
     if (!tcpSocket.listen(persPort))
     {
-        std::cerr << "[Persistence] Failed to listen on 42429" << std::endl;
+        std::cerr << "[Persistence] Failed to listen on 24429" << std::endl;
         return 1;
     }
 
@@ -467,9 +470,13 @@ int main()
     // message and decoded the first. No node ever writes two packets in one send. Five packets sent
     // one at a time all arrived, which was the number that actually mattered.
 
+    std::map<int, DGS::PacketFramer> framers;   // one per connection (event_loop.h)
+    std::vector<int> again;                      // TLS fds with decrypted bytes epoll cannot see
     while (true)
     {
-        int n = epoll_wait(epollFD, events, 64, -1);
+        int n = epoll_wait(epollFD, events, 64, again.empty() ? -1 : 0);
+        for (int rfd : again) { if (n < 64) { events[n].data.fd = rfd; events[n].events = EPOLLIN; ++n; } }
+        again.clear();
         for (int i = 0; i < n; i++)
         {
             int fd = events[i].data.fd;
@@ -485,158 +492,151 @@ int main()
             }
             else if (clientFDs.count(fd))
             {
-                // An epoll wake-up is not proof of application data once TLS is on: the handshake's
-                // trailing records (a TLS 1.3 `NewSessionTicket`, say) wake it too, and the blocking
-                // read below would then wait for a message nobody sent. See `TCPSocket::pending`.
-                if (tcpSocket.tlsEnabled() && !tcpSocket.pending(fd)) continue;
+                // Non-blocking, framed per connection: see include/dgs/event_loop.h (a peer holding
+                // half a frame used to freeze this whole loop).
+                if (!DGS::drainFrames(tcpSocket, fd, framers[fd], again, "Persistence", [&](DGS::Packet& p) {
 
-                uint8_t buffer[8192];
-                int bytes = tcpSocket.receive(fd, buffer, sizeof(buffer));
-                if (bytes <= 0)
+                    // NODE-ONLY PORT. Nothing here belongs to a player: it stores and returns the world's
+                    // state, so an unauthenticated stranger writing to it (or reading it back) is not a
+                    // scenario worth supporting.
+                    if (gate.consume(fd, p)) return;
+                    if (!gate.allows(fd)) { gate.refuse(fd, (int)p.getType()); return; }
+
+                    // A READ. Answer with the stored state, or a bare PKT_NONE when there is nothing for
+                    // that uuid — the caller has to be able to tell "never seen" from "seen, and empty".
+                    if (p.getType() == DGS::PKT_PERSIST_QUERY)
+                    {
+                        uint32_t want = 0;
+                        try { want = p.unpackPersistQuery(); }
+                        catch (const std::exception&) { return; }
+
+                        DGS::EntityTransfer found{};
+                        bool have = false;
+                        try {
+                            have = loadEntity(entities, want, found);
+                        } catch (const std::exception& ex) {
+                            // Same rule as the write path: a database that is not answering degrades the
+                            // service, it does not take the node down.
+                            std::cerr << "[Persistence] FAILED to load uuid=" << want
+                                      << ": " << ex.what() << std::endl;
+                        }
+
+                        DGS::Packet resp;
+                        if (have) resp.pack(found);
+                        else      resp.pack(DGS::PKT_NONE);
+                        tcpSocket.send(fd, resp.getRawData(), resp.getSize());
+                        std::cout << "[Persistence] query uuid=" << want
+                                  << (have ? " -> found" : " -> not stored") << std::endl;
+                        return;
+                    }
+
+                    // A REGION. What a zone asks at start-up: everything you have inside these chunks. The
+                    // answer is a STREAM — one packet per entity, then a bare PKT_NONE to say it has ended.
+                    // The terminator is not decoration: without it "no entities stored" and "the answer has
+                    // not arrived yet" are the same silence, and a zone would have to guess with a timeout.
+                    if (p.getType() == DGS::PKT_PERSIST_RANGE)
+                    {
+                        DGS::PersistRange r{};
+                        try { r = p.unpackPersistRange(); }
+                        catch (const std::exception&) { return; }
+
+                        std::vector<DGS::EntityTransfer> found;
+                        try {
+                            found = loadRange(entities, r, RANGE_HARD_CAP);
+                        } catch (const std::exception& ex) {
+                            std::cerr << "[Persistence] FAILED range query: " << ex.what() << std::endl;
+                        }
+
+                        for (const auto& fe : found)
+                        {
+                            DGS::Packet ep; ep.pack(fe);
+                            tcpSocket.send(fd, ep.getRawData(), ep.getSize());
+                        }
+                        DGS::Packet end; end.pack(DGS::PKT_NONE);
+                        tcpSocket.send(fd, end.getRawData(), end.getSize());
+
+                        std::cout << "[Persistence] range x[" << r.chunkXMin << "," << r.chunkXMax
+                                  << "] y[" << r.chunkYMin << "," << r.chunkYMax
+                                  << "] z[" << r.chunkZMin << "," << r.chunkZMax
+                                  << "] -> " << found.size() << " entities" << std::endl;
+                        return;
+                    }
+
+                    // The SOCIAL plane. These used to arrive here and be silently discarded, because this
+                    // node only understood entities — while the social node believed it was writing
+                    // through and its own state was a plain local variable. A restart unbanned everyone.
+                    if (p.getType() == DGS::PKT_SOCIAL_DELTA)
+                    {
+                        try {
+                            const DGS::SocialDelta d = p.unpackSocialDelta();
+                            storeSocial(db, d);
+                            std::cout << "[Persistence] social delta kind=" << (int)d.kind
+                                      << " target=" << d.targetUuid << " scope=" << d.scopeUuid << std::endl;
+                        } catch (const std::exception& ex) {
+                            std::cerr << "[Persistence] FAILED to store social delta: " << ex.what() << std::endl;
+                        }
+                        return;
+                    }
+                    if (p.getType() == DGS::PKT_ACCOUNT)
+                    {
+                        try {
+                            const DGS::AccountAction a = p.unpackAccountAction();
+                            storeAccount(db, a);
+                            std::cout << "[Persistence] account action=" << (int)a.action
+                                      << " target=" << a.targetUuid << std::endl;
+                        } catch (const std::exception& ex) {
+                            std::cerr << "[Persistence] FAILED to store account action: " << ex.what() << std::endl;
+                        }
+                        return;
+                    }
+                    if (p.getType() == DGS::PKT_SOCIAL_QUERY)
+                    {
+                        try { answerSocialQuery(db, tcpSocket, fd, SOCIAL_HARD_CAP); }
+                        catch (const std::exception& ex) {
+                            std::cerr << "[Persistence] FAILED social query: " << ex.what() << std::endl;
+                            DGS::Packet end; end.pack(DGS::PKT_NONE);
+                            tcpSocket.send(fd, end.getRawData(), end.getSize());
+                        }
+                        return;
+                    }
+
+                    DGS::EntityTransfer e{};
+                    if (!p.tryUnpackEntityTransfer(e)) return;   // malformed: drop it, stay up
+
+                    // ⚠️ WITH `try`. The Mongo call THROWS when the database does not answer, and nothing
+                    // caught it here: an uncaught exception is `std::terminate`, which means **a MongoDB
+                    // outage killed the entire persistence node with the first entity that arrived**. A
+                    // database failure has to degrade the service, not take it down: the node keeps
+                    // accepting and serving, and the loss is recorded.
+                    bool stored = true;
+                    try {
+                        storeEntity(entities, e);
+                    } catch (const std::exception& ex) {
+                        stored = false;
+                        std::cerr << "[Persistence] FAILED to store uuid=" << e.uuid
+                                  << ": " << ex.what() << std::endl;
+                    }
+
+                    DGS::LogEntry entry{};
+                    entry.time_stamp  = (uint64_t)std::time(nullptr);
+                    entry.type        = DGS::LOG_TRANSFER;
+                    entry.entityType  = e.type;
+                    entry.uuid        = e.uuid;
+                    entry.fd          = fd;
+                    entry.bytes       = (uint32_t)p.getSize();
+
+                    logger.log(entry);
+
+                    std::cout << "[Persistence] Entity " << (stored ? "stored" : "LOST")
+                              << " uuid=" << e.uuid << std::endl;
+                }))
                 {
                     epoll_ctl(epollFD, EPOLL_CTL_DEL, fd, nullptr);
                     tcpSocket.closeClient(fd);
                     clientFDs.erase(fd);
                     gate.forget(fd);
-                    continue;
+                    framers.erase(fd);
                 }
-
-                DGS::Packet p;
-                p.setBuffer(buffer, bytes);
-
-                // NODE-ONLY PORT. Nothing here belongs to a player: it stores and returns the world's
-                // state, so an unauthenticated stranger writing to it (or reading it back) is not a
-                // scenario worth supporting.
-                if (gate.consume(fd, p)) continue;
-                if (!gate.allows(fd)) { gate.refuse(fd, (int)p.getType()); continue; }
-
-                // A READ. Answer with the stored state, or a bare PKT_NONE when there is nothing for
-                // that uuid — the caller has to be able to tell "never seen" from "seen, and empty".
-                if (p.getType() == DGS::PKT_PERSIST_QUERY)
-                {
-                    uint32_t want = 0;
-                    try { want = p.unpackPersistQuery(); }
-                    catch (const std::exception&) { continue; }
-
-                    DGS::EntityTransfer found{};
-                    bool have = false;
-                    try {
-                        have = loadEntity(entities, want, found);
-                    } catch (const std::exception& ex) {
-                        // Same rule as the write path: a database that is not answering degrades the
-                        // service, it does not take the node down.
-                        std::cerr << "[Persistence] FAILED to load uuid=" << want
-                                  << ": " << ex.what() << std::endl;
-                    }
-
-                    DGS::Packet resp;
-                    if (have) resp.pack(found);
-                    else      resp.pack(DGS::PKT_NONE);
-                    tcpSocket.send(fd, resp.getRawData(), resp.getSize());
-                    std::cout << "[Persistence] query uuid=" << want
-                              << (have ? " -> found" : " -> not stored") << std::endl;
-                    continue;
-                }
-
-                // A REGION. What a zone asks at start-up: everything you have inside these chunks. The
-                // answer is a STREAM — one packet per entity, then a bare PKT_NONE to say it has ended.
-                // The terminator is not decoration: without it "no entities stored" and "the answer has
-                // not arrived yet" are the same silence, and a zone would have to guess with a timeout.
-                if (p.getType() == DGS::PKT_PERSIST_RANGE)
-                {
-                    DGS::PersistRange r{};
-                    try { r = p.unpackPersistRange(); }
-                    catch (const std::exception&) { continue; }
-
-                    std::vector<DGS::EntityTransfer> found;
-                    try {
-                        found = loadRange(entities, r, RANGE_HARD_CAP);
-                    } catch (const std::exception& ex) {
-                        std::cerr << "[Persistence] FAILED range query: " << ex.what() << std::endl;
-                    }
-
-                    for (const auto& fe : found)
-                    {
-                        DGS::Packet ep; ep.pack(fe);
-                        tcpSocket.send(fd, ep.getRawData(), ep.getSize());
-                    }
-                    DGS::Packet end; end.pack(DGS::PKT_NONE);
-                    tcpSocket.send(fd, end.getRawData(), end.getSize());
-
-                    std::cout << "[Persistence] range x[" << r.chunkXMin << "," << r.chunkXMax
-                              << "] y[" << r.chunkYMin << "," << r.chunkYMax
-                              << "] z[" << r.chunkZMin << "," << r.chunkZMax
-                              << "] -> " << found.size() << " entities" << std::endl;
-                    continue;
-                }
-
-                // The SOCIAL plane. These used to arrive here and be silently discarded, because this
-                // node only understood entities — while the social node believed it was writing
-                // through and its own state was a plain local variable. A restart unbanned everyone.
-                if (p.getType() == DGS::PKT_SOCIAL_DELTA)
-                {
-                    try {
-                        const DGS::SocialDelta d = p.unpackSocialDelta();
-                        storeSocial(db, d);
-                        std::cout << "[Persistence] social delta kind=" << (int)d.kind
-                                  << " target=" << d.targetUuid << " scope=" << d.scopeUuid << std::endl;
-                    } catch (const std::exception& ex) {
-                        std::cerr << "[Persistence] FAILED to store social delta: " << ex.what() << std::endl;
-                    }
-                    continue;
-                }
-                if (p.getType() == DGS::PKT_ACCOUNT)
-                {
-                    try {
-                        const DGS::AccountAction a = p.unpackAccountAction();
-                        storeAccount(db, a);
-                        std::cout << "[Persistence] account action=" << (int)a.action
-                                  << " target=" << a.targetUuid << std::endl;
-                    } catch (const std::exception& ex) {
-                        std::cerr << "[Persistence] FAILED to store account action: " << ex.what() << std::endl;
-                    }
-                    continue;
-                }
-                if (p.getType() == DGS::PKT_SOCIAL_QUERY)
-                {
-                    try { answerSocialQuery(db, tcpSocket, fd, SOCIAL_HARD_CAP); }
-                    catch (const std::exception& ex) {
-                        std::cerr << "[Persistence] FAILED social query: " << ex.what() << std::endl;
-                        DGS::Packet end; end.pack(DGS::PKT_NONE);
-                        tcpSocket.send(fd, end.getRawData(), end.getSize());
-                    }
-                    continue;
-                }
-
-                DGS::EntityTransfer e{};
-                if (!p.tryUnpackEntityTransfer(e)) continue;   // malformed: drop it, stay up
-
-                // ⚠️ WITH `try`. The Mongo call THROWS when the database does not answer, and nothing
-                // caught it here: an uncaught exception is `std::terminate`, which means **a MongoDB
-                // outage killed the entire persistence node with the first entity that arrived**. A
-                // database failure has to degrade the service, not take it down: the node keeps
-                // accepting and serving, and the loss is recorded.
-                bool stored = true;
-                try {
-                    storeEntity(entities, e);
-                } catch (const std::exception& ex) {
-                    stored = false;
-                    std::cerr << "[Persistence] FAILED to store uuid=" << e.uuid
-                              << ": " << ex.what() << std::endl;
-                }
-
-                DGS::LogEntry entry{};
-                entry.time_stamp  = (uint64_t)std::time(nullptr);
-                entry.type        = DGS::LOG_TRANSFER;
-                entry.entityType  = e.type;
-                entry.uuid        = e.uuid;
-                entry.fd          = fd;
-                entry.bytes       = (uint32_t)bytes;
-
-                logger.log(entry);
-
-                std::cout << "[Persistence] Entity " << (stored ? "stored" : "LOST")
-                          << " uuid=" << e.uuid << std::endl;
             }
         }
     }

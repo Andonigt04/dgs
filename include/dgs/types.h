@@ -2,9 +2,20 @@
 #define DGS_TYPES_H
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace DGS
 {
+    /// An environment variable, or `fallback` when it is unset. ONE `getenv` call: the
+    /// `getenv(X) ? getenv(X) : def` idiom this replaces reads the environment twice, and the second
+    /// read can return null if anything unsets it in between — the static analyzer flags every one of
+    /// them as a null pointer passed to `atoi`/`std::string` (clang-analyzer-core.NonNullParamChecker).
+    inline const char* envOr(const char* name, const char* fallback)
+    {
+        const char* v = std::getenv(name);
+        return v ? v : fallback;
+    }
+
     static constexpr uint8_t  MAX_ZONES       = 16;
     // Max lengths (see §4.6 of the plan): replaces the magic 16/4096.
     static constexpr uint32_t MAX_ADDR_LEN    = 16;    // "255.255.255.255"+null. IPv6 → 46 (see the HARUKA_USE_IPV6 build).
@@ -111,6 +122,32 @@ namespace DGS
         // ESTIRA un minimo/maximo por eje hasta incluir el chunk; nunca encoge, para no desalojar lo
         // que ya sirve. Payload: 3 x int32 (chunkX, chunkY, chunkZ).
         PKT_RELOCATE_ZONE   = 28,
+        // THE WORLD CLOCK (world_node, include/dgs/world_clock.h). Everything the world decides as a
+        // pure function of time — day, tides, the sea state, the slow weather — needs ONE time that
+        // every zone and client agree on; until this existed each process used its own clock.
+        //   REQ  (anyone)      : seq u32, clientEcho u64 (opaque, echoed back for the RTT)
+        //   TIME (world_node)  : seq u32, clientEcho u64, worldMs i64, rate f64, segment u64
+        //   SET  (nodes only)  : worldMs i64 (-1 = keep the current time), rate f64
+        PKT_WORLD_TIME_REQ  = 29,
+        PKT_WORLD_TIME      = 30,
+        PKT_WORLD_TIME_SET  = 31,
+        // THE WORLD'S DESCRIPTION (world_node → everyone, sent on connecting): the INPUTS of the pure
+        // functions the engine evaluates — terrain from the seed, weather from (seed, world time),
+        // tides from the world time. world_node does not simulate them; it owns what they are fed,
+        // so every zone, validator and client evaluates THE SAME world.
+        //   version u64, seed u32, profile i32, relief f32, radius f64, center 3×f64, weatherTimeScale f64
+        PKT_WORLD_INFO      = 32,
+        // PERCEPTION (zone → player, see perception.h): what the character only HEARS, as anonymous
+        // points (cell centre + loudness, no uuid/type; the whole set in one datagram, replacing the
+        // last), and the uuids that must stop being drawn because they are no longer perceived.
+        PKT_SOUND_POINTS    = 33,
+        PKT_ENTITY_GONE     = 34,
+        // GROUPS (group.h): entities JOINED together (a tractor and its trailer) cross zones as ONE
+        // unit — every member and every joint in one packet, routed by the group root's chunk.
+        PKT_GROUP_HANDOFF   = 35,
+        // PLAYER TICKET (ticket.h): what a client presents first on a TCP player port (social), so the
+        // node knows WHO it is — issued by the login, signed with the cluster secret.
+        PKT_PLAYER_AUTH     = 36,
 
         PKT_DISCONNECT      = 255
     };
@@ -383,7 +420,19 @@ namespace DGS
         /// pasa al tirar algo, y NO es ACTION_PLACE: colocar una pieza de construccion se valida con
         /// geometria (que no solape, que apoye), y tirar una piedra no tiene ni catalogo ni encaje.
         /// Meterlos por el mismo verbo obligaria al modulo a adivinar cual es cual por el payload.
-        ACTION_DROP   = 7
+        ACTION_DROP   = 7,
+        /// ACT_JOIN: une `target` con la entidad cuyo uuid va en `data` (4 bytes) — enganchar un
+        /// remolque, acoplar un vagon. Un GRUPO cruza zonas entero (group.h). Generico: el DGS no
+        /// sabe que es un remolque, solo que esas dos entidades van unidas.
+        ACTION_JOIN   = 8,
+        /// ACT_SPLIT: rompe la union de `target` con `data` (4 bytes), o todas si `data` va vacio.
+        ACTION_SPLIT  = 9,
+        /// ACT_CONTROL: `actor` toma los MANDOS del objeto del mundo `target` (y de todo su grupo):
+        /// desde ese momento sus actualizaciones de ese uuid se aceptan, validadas con el limite de
+        /// VEHICULO. Conducir es esto: el DGS no sabe que es un volante, solo quien controla que.
+        ACTION_CONTROL = 10,
+        /// ACT_RELEASE: los suelta.
+        ACTION_RELEASE = 11
     };
 
     /// Una peticion de accion, del cliente a SU zona. No lleva uuid del objeto a proposito: quien

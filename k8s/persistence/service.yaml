@@ -7,5 +7,5 @@ spec:
   selector:
     app: persistence
   ports:
-    - port: 42429
-      targetPort: 42429
+    - port: 24429
+      targetPort: 24429

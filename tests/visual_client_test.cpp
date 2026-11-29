@@ -15,7 +15,7 @@ int main() {
 
     // 1. Initial connection to the HeadServer
     DGS::TCPSocket head;
-    bool connected = head.connect("127.0.0.1", 42424);
+    bool connected = head.connect("127.0.0.1", 24424);
     if (!connected) std::cerr << "[VisualTest] No connection to HeadServer, offline mode" << std::endl;
 
     // 2. Loop simulation
