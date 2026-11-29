@@ -33,6 +33,7 @@
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 #include "include/dgs/network.h"
 #include "include/dgs/packet.h"
+#include "tests/metric.h"
 
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -414,6 +415,23 @@ int main(int argc, char** argv)
         if (g_proxySendFailures.load() > 0)
             std::printf("         (the proxy failed to forward %d of %d datagrams)\n",
                         g_proxySendFailures.load(), sent);
+        // The FALSE POSITIVES per case, published one by one. It is the figure this test lives on:
+        // how often the validator throws out a clean player because the network reached them broken.
+        // The key comes from the case's name, which carries spaces and a '%' ("20 % loss") and has to
+        // be a single word here.
+        {
+            auto publish = [&](const char* what, long long value, const char* unit) {
+                char key[96];
+                std::snprintf(key, sizeof key, "%s_%s", what, c.name);
+                for (char* p = key; *p; ++p)
+                    if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+                          (*p >= '0' && *p <= '9') || *p == '_')) *p = '_';
+                dgsMetricI(key, value, unit);
+            };
+            publish("false_positives", falsePos, "");
+            publish("dropped_datagrams", dropped, "");
+            publish("sent_datagrams", sent, "");
+        }
         if (!controlOk) ++g_casesWithNoTraffic;
 
         if (std::strcmp(c.name, "20 % REORDERING") == 0) {
