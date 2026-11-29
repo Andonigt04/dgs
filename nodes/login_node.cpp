@@ -296,7 +296,8 @@ int main(int argc, char** argv)
     api->set_read_timeout(5, 0);
 
     Throttle throttle;
-    const bool openRegistration = std::getenv("LOGIN_OPEN_REGISTRATION") && std::string(std::getenv("LOGIN_OPEN_REGISTRATION")) == "1";
+    const char* openReg = std::getenv("LOGIN_OPEN_REGISTRATION");   // read ONCE: two getenv calls are not "the same pointer" to the analyzer
+    const bool openRegistration = openReg && std::string(openReg) == "1";
     const uint64_t epoch = (uint64_t)envD("WORLD_EPOCH_MS", (double)wallMs());
 
     auto credentials = [](const httplib::Request& req, std::string& name, std::string& pw) {
