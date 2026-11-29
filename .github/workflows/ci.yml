@@ -242,7 +242,9 @@ jobs:
         run: |
           for img in $(docker images --format '{{.Repository}}' | grep -E '^dgs-' | sort -u); do
             [ "$img" = dgs-base ] && continue
-            ref="$REGISTRY/$img:${GITHUB_SHA::12}"
+            # ghcr.io/<OWNER> with the owner as GitHub writes it ("Andonigt04") is not a valid image
+            # name: Docker requires lowercase repositories, and `docker tag` refused the first image.
+            ref="${REGISTRY,,}/$img:${GITHUB_SHA::12}"
             docker tag "$img:ci" "$ref"
             docker push "$ref"
             digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$ref")
