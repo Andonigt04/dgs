@@ -192,7 +192,7 @@ static bool findPlaced(DGS::UDPSocket& obs, int ms, uint32_t& uuid, std::string&
 {
     bool got = false;
     uint8_t buf[8192]; std::string from; int port = 0;
-    while (obs.receive(buf, sizeof(buf), from, port) > 0) {}   // vaciar el pasado
+    for (const uint64_t stop = nowMs() + 150; nowMs() < stop && obs.receive(buf, sizeof(buf), from, port) > 0;) {}   // drain the past, bounded: the zone never goes quiet
     const uint64_t until = nowMs() + (uint64_t)ms;
     while (nowMs() < until)
     {

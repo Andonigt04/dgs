@@ -183,7 +183,10 @@ static void sendEntity(DGS::UDPSocket& udp, uint32_t uuid, float x, uint16_t dat
 static void observe(DGS::UDPSocket& udp, uint32_t uuid, int ms, int& outSize, float& outX)
 {
     uint8_t buf[8192]; std::string from; int port = 0;
-    while (udp.receive(buf, sizeof(buf), from, port) > 0) {}   // drain the past
+    // Drain the past, BOUNDED IN TIME: the zone keeps sending, and since its broadcast is spread over
+    // the ticks of a period a socket that is both observer and client gets two bursts per period —
+    // closer together than this socket's 60 ms timeout, so "until it is quiet" never came (CI timeout).
+    for (const uint64_t stop = nowMs() + 150; nowMs() < stop && udp.receive(buf, sizeof(buf), from, port) > 0;) {}
 
     outSize = -1; outX = 0.0f;
     const uint64_t until = nowMs() + (uint64_t)ms;
@@ -192,7 +195,7 @@ static void observe(DGS::UDPSocket& udp, uint32_t uuid, int ms, int& outSize, fl
         DGS::Packet hello; hello.pack(DGS::PKT_OBSERVE); hello.writeString(kToken);
         udp.send("127.0.0.1", kZoneUdp, hello.getRawData(), hello.getSize());
         std::this_thread::sleep_for(std::chrono::milliseconds(80));
-        for (;;)
+        while (nowMs() < until)   // not "until quiet": the zone never goes quiet (see the drain above)
         {
             const int n = udp.receive(buf, sizeof(buf), from, port);
             if (n <= 0) break;
@@ -238,7 +241,10 @@ static size_t watch(DGS::UDPSocket& udp, int ms)
 {
     uint8_t buf[8192];
     std::string from; int port = 0;
-    while (udp.receive(buf, sizeof(buf), from, port) > 0) {}   // drain the past
+    // Drain the past, BOUNDED IN TIME: the zone keeps sending, and since its broadcast is spread over
+    // the ticks of a period a socket that is both observer and client gets two bursts per period —
+    // closer together than this socket's 60 ms timeout, so "until it is quiet" never came (CI timeout).
+    for (const uint64_t stop = nowMs() + 150; nowMs() < stop && udp.receive(buf, sizeof(buf), from, port) > 0;) {}
 
     DGS::ObserverState st(kChunkM, /*ttlMs*/ 600);
     const uint64_t until = nowMs() + (uint64_t)ms;
@@ -247,7 +253,7 @@ static size_t watch(DGS::UDPSocket& udp, int ms)
         DGS::Packet hello; hello.pack(DGS::PKT_OBSERVE); hello.writeString(kToken);
         udp.send("127.0.0.1", kZoneUdp, hello.getRawData(), hello.getSize());
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        for (;;)
+        while (nowMs() < until)   // not "until quiet": the zone never goes quiet (see the drain above)
         {
             const int n = udp.receive(buf, sizeof(buf), from, port);
             if (n <= 0) break;

@@ -159,7 +159,7 @@ static size_t watch(DGS::UDPSocket& udp, int ms)
 {
     uint8_t buf[8192];
     std::string from; int port = 0;
-    while (udp.receive(buf, sizeof(buf), from, port) > 0) {}   // discard anything already queued
+    for (const uint64_t stop = nowMs() + 150; nowMs() < stop && udp.receive(buf, sizeof(buf), from, port) > 0;) {}   // drain the past, bounded: the zone never goes quiet
 
     DGS::ObserverState st(kChunkM, /*ttlMs*/ 400);
     const uint64_t until = nowMs() + (uint64_t)ms;
