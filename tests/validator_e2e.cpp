@@ -138,6 +138,10 @@ static int askVerdict(DGS::TCPSocket& zone, uint32_t reqId,
 
 int main(int argc, char** argv)
 {
+    // A peer hanging up while we write must FAIL a check, not kill the test: without this, the fake
+    // head/persistence or askVerdict writing to a closed validator died by SIGPIPE (seen in CI/TLS),
+    // and the report said nothing about WHICH step failed. Same line as every other forking test.
+    signal(SIGPIPE, SIG_IGN);
     const char* nodePath = (argc > 1) ? argv[1] : "./build/validador_node";
     const char* stubPath = (argc > 2) ? argv[2] : "./build/stub_rules.so";
 

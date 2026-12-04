@@ -90,34 +90,136 @@ node (the one holding the *lease*), and its neighbours project it as a ghost in 
 
 ## Node Overview
 
-| Node | Protocol | Port | Role |
-|------|----------|------|------|
-| `head_server_node` | TCP | 24424 · players 24434 | Orchestration, zone routing, k8s scaling |
-| `zone_node` | TCP + UDP | 24425 (UDP) | Entity simulation (lease), metrics, ghosts |
-| `validador_node` | UDP + TCP | 24427 / 24428 | Position validation (arbiter), forwarding to persistence |
-| `persistance_node` | TCP | 24429 | MongoDB entity state (upsert + read-back), asynchronous CSV log |
-| `social_node` | TCP | 24430 · players 24440 | Non-spatial plane: guilds, friends, bans, chat |
-| `world_node` | TCP | 24431 · players 24441 | The world clock: one time for every zone and client (next: the slow world state — weather, sea state, terrain edit log) |
-| `login_node` | HTTPS | 24443 | Accounts (scrypt), throttling, session + UDP keys + ticket for the player ports |
-| `DGS::Client` (`src/client.cpp`, a library) | HTTPS + TCP + UDP | — | What a game links: login → zone discovery → game |
+| Node | Protocol | Default port(s) | Role |
+|------|----------|-----------------|------|
+| `head_server_node` | TCP | node 24424 · players 24434 | Orchestration, zone routing, zone queries, scaling hooks |
+| `zone_node` | TCP + UDP | UDP 24425 (node TCP is local/ephemeral in current setup) | Entity simulation/leases, ghosts, handoffs, observer feed, zone broadcast |
+| `validador_node` | UDP + TCP | UDP 24427 · TCP 24428 | Movement/action validation arbiter; forwards accepted state to persistence |
+| `persistance_node` | TCP | 24429 | MongoDB entity state (upsert/read-back/range), async CSV log, social state persistence |
+| `social_node` | TCP | node 24430 · players 24440 | Non-spatial plane: guilds/friends/bans/permissions/chat |
+| `world_node` | TCP | node 24431 · players 24441 | World clock and world description (`WorldInfo`) for zones/clients |
+| `login_node` | HTTPS | 24443 | Accounts (scrypt), throttling, session/ticket issuance, world/group key bootstrap |
+| `DGS::Client` (`src/client.cpp`, library) | HTTPS + TCP + UDP | — | Game-side client: login, zone discovery, UDP state, chat, actions, polling |
 
-"players" = the node's PLAYER port (`include/dgs/player_listener.h`): what game clients connect to —
-server-authenticated TLS, a fixed packet list. The other ports are node-only. (Every port moved from
-424xx to 244xx: 424xx is inside Linux's ephemeral range, 32768-60999, and on a dev machine an outgoing
-connection can be holding one — a head failed to start that way.)
+"Players" ports are served by `include/dgs/player_listener.h`: server-authenticated TLS, a fixed
+packet allowlist, and handshake work off the node event loop. Node ports are for DGS node traffic.
+All default DGS ports are in the 244xx range to avoid Linux ephemeral-port collisions.
 
 ---
 
-## Tech Stack
+## Technology Stack & Setup
 
-- **Language** — C++17
-- **Build** — CMake 3.14+ with FetchContent
-- **Networking** — raw POSIX sockets, Linux epoll
-- **Database** — MongoDB via mongocxx (built and tested against 3.11.0)
-- **HTTP** — [cpp-httplib](https://github.com/yhirose/cpp-httplib) (header-only)
-- **Containers** — multi-stage Docker
-- **Orchestration** — Kubernetes (tested with minikube) + Terraform
-- **Rules module** — `dlopen`/`dlsym` (`dgs_game_module_v1`), C ABI
+### Summary
+
+DGS is a C++17 distributed game-server stack built with CMake, running on Linux networking primitives (epoll, POSIX sockets, TCP/UDP), with optional MongoDB persistence, OpenSSL/TLS crypto, Docker/Kubernetes deployment assets, and a C-ABI rules plugin model. Most components are optional at runtime/build time: you can build and test core nodes without MongoDB, run without TLS/node auth, or deploy locally before using Kubernetes/Terraform.
+
+| Area | Technology | Used for | Main setup |
+|------|------------|----------|------------|
+| Language/runtime | C++17, Linux/POSIX | Nodes, client library, tools, tests | Build on Linux with a C++17 compiler; epoll is Linux-specific. |
+| Build | CMake ≥ 3.14, Ninja/Make, GCC/Clang | Configure/build targets, tests, sanitizers, fuzz | `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j$(nproc)` |
+| Networking | TCP/UDP sockets, epoll, custom packet framing | Node control plane, game UDP plane, player ports | Open 244xx ports as needed; run nodes with env vars/defaults. |
+| Security/crypto | OpenSSL (`libssl`, `libcrypto`) | mTLS for TCP, AES-256-GCM UDP sealing, HMAC auth/tickets | Install `libssl-dev`; generate certs with `./tools/tls/make_certs.sh /tmp/dgs-tls`; set `DGS_TLS_*` / `DGS_CLUSTER_SECRET` / UDP key env vars. |
+| Persistence | MongoDB + mongocxx/bsoncxx | `persistance_node`, entity/social durable state | Optional. Provide mongocxx (`CI: 3.11.0`, Docker base: `r4.0.0`), run MongoDB, set `MONGO_URI`/`MONGO_DB`. |
+| HTTP/API | cpp-httplib (header-only, `third_party/`) | Login/API/client HTTP(S) helpers, fake login API | No external install; linked in CMake where needed. |
+| Game rules | `dlopen`/`dlsym`, C ABI (`dgs_game_module_v1`) | Per-project validation/simulation rules | Build a `.so` exporting `dgs_game_module_v1()`; pass module path via node/tool args/env (e.g. `GAME_MODULE_SO`). |
+| Containers | Docker, multi-stage Dockerfiles | Reproducible node images | `docker build -f docker/Dockerfile.base -t dgs-base .` then build node Dockerfiles. |
+| Orchestration | Kubernetes manifests, minikube, cert-manager, RBAC/HPA/NetworkPolicy | Cluster deployment | Install kubectl/minikube/cert-manager; run `./k8s/deploy.sh` or apply manifests manually. |
+| Infra provisioning | Terraform modules (`terraform/`) | Optional network/k8s/mongodb/node infra | `terraform init/apply` in `terraform/`; optional, not required for local/standalone runs. |
+| Observability | Prometheus text metrics, Grafana, Falco | Node metrics, dashboards, runtime rules | Enable metrics ports/env as configured; deploy `k8s/monitoring` and optional Falco. |
+| Quality/security CI | CTest, ASan/UBSan/TSan, libFuzzer, Boofuzz, testssl.sh, Trivy, Kubescape, Kyverno, gitleaks, toxiproxy | Regression, sanitizers, fuzzing, config/TLS/runtime checks | Use CMake options (`DGS_ASAN`, `DGS_TSAN`, `DGS_FUZZ`) and scripts under `tools/ci/`, `tools/fuzz/`, `tools/chaos/`. |
+
+### Per-technology setup
+
+#### C++17 / CMake
+
+- **Purpose:** compiles all nodes, `dgs_client`, tools, and tests.
+- **Requirements:** CMake ≥ 3.14, C++17 compiler, Linux for epoll-based runtime.
+- **Setup:**
+  ```bash
+  sudo apt-get install -y cmake ninja-build build-essential libssl-dev pkg-config
+  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+  cmake --build build
+  ```
+- **Useful options:** `-DDGS_BUILD_NODES=ON|OFF`, `-DDGS_ASAN=ON`, `-DDGS_TSAN=ON`, `-DDGS_FUZZ=ON`, `-DCMAKE_PREFIX_PATH=<mongocxx-prefix>`.
+
+#### OpenSSL / TLS / UDP crypto
+
+- **Purpose:** mutual TLS for node TCP links, server-auth TLS for player ports, HMAC node/player auth, AES-256-GCM UDP sealing.
+- **Requirements:** `libssl-dev` at build time; certificates/keys at runtime for TLS.
+- **Local test cert setup:**
+  ```bash
+  ./tools/tls/make_certs.sh /tmp/dgs-tls
+  export DGS_TLS_CERT=/tmp/dgs-tls/node.crt
+  export DGS_TLS_KEY=/tmp/dgs-tls/node.key
+  export DGS_TLS_CA=/tmp/dgs-tls/ca.crt
+  ```
+- **Notes:** TCP TLS is enabled only when cert/key/CA are all set. Player ports can use `DGS_PLAYER_TLS_CERT/KEY/CA`. UDP uses `DGS_UDP_KEY` (group) and `DGS_UDP_MASTER`/session keys for per-session uplink identity.
+
+#### MongoDB / mongocxx (optional)
+
+- **Purpose:** durable entity and social state in `persistance_node`.
+- **Requirements:** MongoDB server + mongocxx/bsoncxx for building `persistance_node`.
+- **Setup:**
+  ```bash
+  # MongoDB for local testing
+  docker run -d --rm -p 27017:27017 mongo:7
+
+  # Configure/build with mongocxx available
+  cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/opt/mongocxx
+  cmake --build build
+  ```
+- **Runtime env:** `MONGO_URI`, `MONGO_DB`. For tests: `MONGO_HOST`, `MONGO_PORT`, `DGS_REQUIRE_MONGO=1`.
+- **Behavior when missing:** CMake skips `persistance_node` and Mongo-dependent tests if mongocxx is not found.
+
+#### cpp-httplib
+
+- **Purpose:** lightweight HTTP/HTTPS client/server support.
+- **Setup:** vendored as header-only in `third_party/`; no package install required. OpenSSL support is enabled by CMake definitions/linking.
+
+#### Rules module (`dlopen`)
+
+- **Purpose:** game-specific rules/validation loaded by nodes without recompiling core.
+- **Setup:** build a shared object exporting `dgs_game_module_v1()`; provide it to tools/nodes that load rules (for example validator/zone tests and local runs use `GAME_MODULE_SO`/CLI args depending on tool).
+- **Check:** `tests/robust_test.cpp` validates determinism by loading the same module twice.
+
+#### Docker
+
+- **Purpose:** package node binaries with runtime dependencies.
+- **Setup:**
+  ```bash
+  docker build -f docker/Dockerfile.base -t dgs-base .
+  docker build -f docker/Dockerfile.head_server -t dgs-head-server:latest .
+  # ...other docker/Dockerfile.<node> files
+  ```
+- **Notes:** base image is Ubuntu 22.04, installs build deps and mongocxx; runtime images run as non-root UID 10001 and expose node ports.
+
+#### Kubernetes / minikube
+
+- **Purpose:** deploy node workloads, services, RBAC, HPA, policies, monitoring.
+- **Setup:**
+  ```bash
+  minikube start --driver=docker
+  ./k8s/deploy.sh
+  kubectl get pods -n dgs -w
+  ```
+- **Dependencies:** cert-manager CRDs/certs for TLS manifests; optional Kyverno/Falco/monitoring components. `k8s/deploy.sh` checks cert-manager and applies TLS before workloads.
+
+#### Terraform (optional)
+
+- **Purpose:** provision support infra (network, k8s cluster, MongoDB) and wire outputs for DGS deployment.
+- **Setup:**
+  ```bash
+  cd terraform
+  terraform init
+  terraform apply
+  ```
+- **Notes:** optional by design; standalone/local/kubectl workflows do not require it. Credentials/config should come from environment/TF vars, not hardcoded secrets.
+
+#### Observability & security tooling
+
+- **Prometheus/Grafana:** metrics exposed by nodes (`include/dgs/metrics.h`), manifests under `k8s/monitoring/`.
+- **Falco:** runtime rules under `k8s/security/`.
+- **CI/security checks:** GitHub workflows in `.github/workflows/` run tests, sanitizers, fuzzing, TLS/config scans. Local helper scripts live in `tools/ci/`, `tools/fuzz/`, `tools/chaos/`.
 
 ---
 
@@ -126,13 +228,23 @@ connection can be holding one — a head failed to start that way.)
 ```
 dgs/
 ├── include/dgs/
-│   ├── types.h            # Shared structs and enums (packets, leases, lifecycle)
-│   ├── packet.h/cpp       # Serialisation (pack/unpack)
-│   ├── network.h/cpp      # TCPSocket, UDPSocket
-│   ├── orchestrator.h     # Zone topology + k8s scaling API + lifecycle
-│   ├── game_module.h      # ABI of the per-project rules module (dlopen)
+│   ├── types.h            # Shared structs, enums, packet IDs, wire caps
+│   ├── packet.h           # Packet encoding/decoding
+│   ├── network.h          # TCPSocket, UDPSocket, TLS, framing helpers
+│   ├── client.h           # DGS::Client: login, zone discovery, sendState/action/chat, polling
+│   ├── auth.h             # Node authentication (HMAC over cluster secret)
+│   ├── event_loop.h       # Non-blocking packet framing for node loops
+│   ├── game_module.h      # C ABI for per-project rules modules (dlopen)
+│   ├── group.h            # Joined entities handed off as one unit
+│   ├── logger.h           # Asynchronous CSV logger
+│   ├── metrics.h          # Prometheus text metrics
+│   ├── observer.h         # Read-only observer feed subscription
+│   ├── orchestrator.h     # Zone topology, lifecycle, k8s scaling hooks
+│   ├── perception.h       # SEEN/HEARD/NONE perception and sound/entity-gone packets
+│   ├── player_listener.h  # Player-facing TLS ports with handshake offload
 │   ├── thread_pool.h      # N-worker ThreadPool
-│   └── logger.h           # Asynchronous CSV logger
+│   ├── ticket.h           # Signed player tickets for TCP player ports
+│   └── world_clock.h      # World time segment, sync packets, world info
 ├── nodes/
 │   ├── head_server_node.cpp
 │   ├── zone_node.cpp
@@ -143,57 +255,71 @@ dgs/
 │   └── login_node.cpp
 ├── src/
 │   ├── packet.cpp
-│   └── network.cpp
+│   ├── network.cpp
+│   └── client.cpp
 ├── tests/
-│   ├── wire_test.cpp          # Golden wire-format layout (P0)
-│   ├── socket_framing_test.cpp # One send is one receive, and an oversized message stays contained
-│   ├── auth_e2e.cpp           # Who is allowed to be a node
-│   ├── tls_test.cpp           # What anyone on the path can read (TCP)
-│   ├── udp_crypto_test.cpp    # ...and on the UDP game plane
-│   ├── interest_e2e.cpp       # A player is told about what is near them
-│   ├── cli_test.cpp           # The `dgs` tool: injection, a status that lied, an off-by-one table
-│   ├── robust_test.cpp        # Determinism by double dlopen + atomic concurrency
-│   ├── spawn_parity_test.cpp  # Deterministic generation parity
-│   ├── validator_e2e.cpp      # The validator end to end (arbiter answers)
-│   ├── zone_e2e.cpp           # The zone end to end (asks and obeys)
-│   ├── zone_policy_e2e.cpp    # Ban, lease expiry and the circuit breaker
-│   ├── net_degraded.cpp       # UDP path under loss, delay and reordering
-│   ├── reconnect_e2e.cpp      # Reconnection and descriptor ownership
-│   ├── ghost_e2e.cpp          # Ghosts and authority handoff
-│   ├── action_e2e.cpp         # The fail-closed action path
-│   ├── social_e2e.cpp         # Chat, rate limit, selective persistence
-│   ├── head_routing_e2e.cpp   # Routing with two disjoint zones
-│   ├── persistence_e2e.cpp    # A dead database (survival) and a live one (save and retrieve)
-│   ├── restore_e2e.cpp        # A zone that comes back with its world still in it
-│   ├── social_persist_e2e.cpp # A ban that survives a restart of the social node
-│   ├── handoff_e2e.cpp        # An entity crossing a border cannot vanish (at-least-once)
-│   ├── orchestrator_test.cpp  # Lifecycle queue, handoff on failure, lease eviction
-│   ├── client_e2e.cpp         # Login gate, zone discovery, per-chunk cache
-│   ├── ping_pong.cpp
-│   ├── thread_pool_test.cpp
-│   └── logger_test.cpp
+│   ├── auth_e2e.cpp              # Node authentication
+│   ├── action_e2e.cpp            # Fail-closed action path
+│   ├── client_*.cpp              # DGS::Client e2e (claims, clock, handoff, world, base)
+│   ├── cli_test.cpp              # dgs CLI safety and behaviour
+│   ├── dns_deadline_test.cpp     # DNS/connect deadline behaviour
+│   ├── ghost_e2e.cpp             # Ghosts and authority handoff
+│   ├── group_handoff_e2e.cpp     # Group/joint handoff
+│   ├── handoff_e2e.cpp           # At-least-once border handoff
+│   ├── head_routing_e2e.cpp      # Routing with two disjoint zones
+│   ├── identity_e2e.cpp          # Session identity on the wire
+│   ├── interest_e2e.cpp          # Interest management
+│   ├── load_model.cpp            # Calibrated capacity projection (runs in CTest where registered)
+│   ├── login_e2e.cpp             # Login node
+│   ├── malformed_e2e.cpp         # Malformed/truncated packets do not kill nodes
+│   ├── metrics_test.cpp          # Prometheus metrics
+│   ├── net_degraded.cpp          # Degraded UDP path and false positives
+│   ├── observer_e2e.cpp          # Read-only observer feed
+│   ├── orchestrator_test.cpp     # Lifecycle, reassignment, lease eviction
+│   ├── perception_*.cpp          # Perception rules and e2e
+│   ├── persistence_e2e.cpp       # Persistence outage survival + live store/read
+│   ├── place_action_e2e.cpp      # Place action through validator/server
+│   ├── player_port_e2e.cpp       # Player-facing ports
+│   ├── reconnect_e2e.cpp         # Reconnection and descriptor ownership
+│   ├── restore_e2e.cpp           # Zone restore from persistence
+│   ├── robust_test.cpp           # Double-dlopen determinism
+│   ├── s1_jitter_e2e.cpp         # S1 jitter/bunched packets
+│   ├── social_*.cpp              # Social/chat and persisted social state
+│   ├── socket_framing_test.cpp   # One send is one receive
+│   ├── spawn_parity_test.cpp     # Deterministic generation parity
+│   ├── split_resize_e2e.cpp      # Zone resize/split handling
+│   ├── thread_pool_test.cpp      # ThreadPool
+│   ├── tls_test.cpp              # TLS confidentiality/identity/handshake deadlines
+│   ├── udp_crypto_test.cpp       # UDP sealing and identity
+│   ├── validator_e2e.cpp         # Validator arbiter e2e
+│   ├── viewer_e2e.cpp            # Viewer/observer feed against a real zone
+│   ├── wire_test.cpp             # Golden wire layout
+│   ├── world_*e2e.cpp            # World clock/object/zone clock e2e
+│   ├── zone_*.cpp                # Zone e2e, policy, clock
+│   └── fuzz/                     # libFuzzer targets (packet, framer, auth)
 ├── tools/
 │   ├── dgs_cli.cpp        # CLI: run/install/up/down/status/logs
-│   ├── load_zone.cpp      # How many players one zone holds, and what gives way first
-│   ├── demo_player.cpp    # A crowd walking around, so the viewer has something to show
-│   ├── fill_world.cpp     # N players against a live head (per-session keys, crossers, payload)
-│   ├── stress/            # stress_cluster.py: the cluster + ramp that GitHub Actions runs
-│   └── ci_test_summary.py # CTest JUnit -> job summary + annotations of failed tests
+│   ├── load_zone.cpp      # How many players one zone holds
+│   ├── demo_player.cpp    # Synthetic crowd for a viewer
+│   ├── demo_cluster.sh    # Two-zone local demo cluster
+│   ├── fill_world.cpp     # Populate a live cluster through the head
+│   ├── fake_login_api.cpp # Dev/test-only login stub (not for deployment)
+│   ├── ci_test_summary.py # CTest JUnit -> job summary + annotations
+│   ├── ci/                # Pinned CI/security helpers
+│   ├── chaos/             # toxiproxy chaos checks
+│   ├── fuzz/              # Boofuzz live-node fuzzing
+│   ├── stress/            # stress_cluster.py and stress workflows support
+│   └── tls/               # Local test certificate generation
 ├── terraform/
 │   ├── main.tf
 │   └── modules/{network,k8s,mongodb,zone_node,validador,social}/
-├── docker/                # Dockerfile per node
+├── docker/                # Dockerfile.base + one Dockerfile per node
 ├── k8s/                   # Kubernetes manifests
 │   ├── namespace.yaml
-│   ├── mongodb/
-│   ├── head-server/       # Deployment + Service + RBAC
-│   ├── zone-node/         # Deployment + Service + HPA
-│   ├── validador/
-│   ├── persistence/
-│   ├── login/ social/ world/
+│   ├── head-server/ login/ mongodb/ persistence/ social/ validador/ world/ zone-node/
 │   ├── monitoring/        # Prometheus, Grafana, alert rules
 │   ├── security/          # Falco rules
-│   ├── policies/ network/ tls/   # Kyverno, NetworkPolicies, cert-manager
+│   ├── policies/ network/ tls/
 │   └── deploy.sh
 └── third_party/
 ```
@@ -402,10 +528,9 @@ LOAD_MIN_N=1000 LOAD_HZ=20 LOAD_SPREAD_CHUNKS=100 LOAD_INTEREST_M=500 LOAD_DRAIN
 ```
 
 They are **not** in CI: they take minutes, want a thousand file descriptors, and on a two-core runner
-they would measure the runner. `tests/load_model.cpp` is the part that does run on every push — it
-projects from these measurements and is calibrated against all eight of them (loop within 12 %, egress
-within 10 % at the measured tick), so a change that makes the wire fatter or the syscalls dearer shows
-up there instead of in a load test nobody runs.
+they would measure the runner. `tests/load_model.cpp` contains the calibrated projection model for
+these measurements; it is useful as a sanity model, but it is not currently registered as a CTest in
+`CMakeLists.txt`, so treat `tools/load_zone` / stress workflows as the measured paths.
 
 **The remaining wall is syscalls, not bytes.** Loop time barely moved (31.6 → 28.0 ms at N=64) while
 the bytes fell 67×, and it is almost exactly proportional to the number of DATAGRAMS: 6.8 µs each at
@@ -418,6 +543,22 @@ every population including a single idle player, because its per-tick blocking w
 ~220 ms — and the node's own `performance` metric reported 211 µs of work, so nothing in its telemetry
 could ever show it. One `poll` over its sockets plus a fixed-period tick took it to 10.2 Hz and player
 latency from 142 ms to 44. `tests/viewer_e2e.cpp` pins the rate so it cannot rot back.
+
+## Performance (GitHub Actions)
+
+GitHub Actions also publishes performance/regression signals in the GitHub web UI: **Actions → workflow run → job/run Summary**. These are CI reports, not Prometheus runtime metrics.
+
+| Workflow | What it measures | Where to see it | Main metrics |
+|---|---|---|---|
+| `ci.yml` | Test execution and regressions (Release/ASan/TSan/TLS jobs) | Job Summary + annotations | Per-test time, total time, checks OK/failed, failed checks, optional `METRIC <key> <value> [unit]` lines emitted by tests (`tests/metric.h`, parsed by `tools/ci_test_summary.py`) |
+| `stress.yml` | Real-cluster capacity/correctness under load | Job Summary + artifact `dgs-stress-<scenario>` (`summary.md`, `results.json`, logs) | `players`, `handoffs acked`, `crossings`, `zone queries`, `still in the world`, `entities served`, `tick p99 (ms)`, `over budget`, `slowest phase (p99)`, `generator rate`, sustained players/verdict |
+| `stress-curve.yml` | Degradation across fixed stages (keeps going) | Job Summary + artifact `dgs-curve` | Same stage metrics as stress, across configured player counts/payload/interest settings |
+
+Notes:
+
+- **Stress metrics meaning:** `tick p99` is zone tick tail latency against the 100 ms budget; `over budget` is the overrun ratio; `slowest phase` comes from `dgs_zone_phase_{udp,val,head,sim,xfer,bcast,rest}_ms`; `generator rate` shows whether the load harness kept up; `still in the world`/conservation catches dropped players.
+- **Interpretation:** stress numbers are measured on a GitHub runner (single machine, loopback, runner limits). Use them for CI trend/regression; use `tools/load_zone` and the measured capacity section above for dedicated capacity measurements.
+- **Correctness gate:** stress workflows fail on correctness problems (dead node, lost entities, missing handoffs), while reaching capacity is reported as a result.
 
 ---
 
@@ -1022,7 +1163,7 @@ ones whose chunk has left its bounds. So the crossing has to be reported to the 
 `handoff_e2e` does exactly that — it sends the out-of-bounds chunk to the zone that owns the entity —
 which is why it passes.
 
-`Client::sendTransform` did the opposite. On a chunk change it asked the head **first** and sent the
+The old `Client::sendTransform` did the opposite. On a chunk change it asked the head **first** and sent the
 next datagram to the new zone, so the previous owner never heard the player had left. It simply
 stopped receiving updates and the lease GC dropped them a few seconds later. Measured with the real
 client, a real head and two real `zone_node`s, walking a player from chunk 0 into chunk 1:
@@ -1049,19 +1190,21 @@ and its counter-proof is a player who never crosses, who must cause none.
 
 ### Two more packets that contradicted the last one
 
-Found while writing that test, both silent, both in the same family:
+Found while writing that test, both silent, both in the same family (this is historical context; the
+current client API is `sendState(...)`, which carries position/rotation and an opaque payload in one
+call):
 
-- **`sendTransform` sent a zeroed `Stats`.** The zone's S1 filter allows `maxSpeed * dt + 1 m` and
+- **The old `sendTransform` sent a zeroed `Stats`.** The zone's S1 filter allows `maxSpeed * dt + 1 m` and
   believes the most recent packet, so `maxSpeed` was 0 and the 1 m of slack was the only thing letting
   anyone move: about **20 m/s at 20 Hz**, for every player in the engine. Anything faster was discarded
-  without a word — indistinguishable from packet loss. `sendStats` could declare a speed and the very
+  without a word — indistinguishable from packet loss. The old `sendStats` could declare a speed and the very
   next transform erased it.
-- **`sendStats` and `sendInventory` sent a zeroed position**, teleporting the player to the origin of
+- **The old `sendStats` and `sendInventory` sent a zeroed position**, teleporting the player to the origin of
   their chunk. S1 rejected them, correctly, so declaring stats was itself unreliable.
 
-The client now remembers both and carries them, and phase C of `client_handoff_e2e` measures it: a
-player who declares 400 m/s gets 16+ of 20 fast steps accepted, one who declares nothing gets 18 of 20
-**rejected**.
+The client now carries state through one `sendState(...)` call, and phase C of `client_handoff_e2e`
+measures the speed-declaration case: a player who declares 400 m/s gets 16+ of 20 fast steps accepted,
+one who declares nothing gets 18 of 20 **rejected**.
 
 > That check is a comparison rather than a zero on purpose. S1 measures `dt` from the **arrival time**
 > of consecutive datagrams, so when packets bunch — which they do the moment the machine is busy — two
@@ -1640,9 +1783,7 @@ Written down because a list of what is not there is worth more than a list of wh
   `login_node` authenticates for real now, but a client still has to be given the cluster's CA some
   other way to verify the player ports, and a connection that floods a player port is bounded only by
   the packet list, not by a rate.
-- **Nothing has anything to put in `sendInventory` yet.** The path exists end to end now
-  (`Haruka::Network::sendInventory` → `Application` → `Client`) and the zone keeps what it is sent, but
-  no game serialises a backpack into it, so the blob is always empty.
+- **No game currently serialises meaningful entity payload through `Client::sendState(..., data, size)`.** The path exists end to end — the client carries an opaque payload, the zone keeps it, and `dataSize == 0` means "unchanged" rather than "empty" — but no shipped game fills it with real state yet.
 - **A player who only listens does not hear their guild.** The social node learns which uuid is behind
   a connection from the chat that connection SENDS — which is what the protocol already carries — so a
   player who has never spoken is unknown, and an unknown connection is not given a guild's

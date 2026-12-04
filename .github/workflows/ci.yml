@@ -141,11 +141,17 @@ jobs:
 
   # ── ThreadSanitizer ─────────────────────────────────────────────────────────────────────────────
   # Separate because TSan shifts timings enough that a failure here does not mean the same thing.
+  # ubuntu-24.04 (gcc 13), NOT 22.04: gcc 11's TSan does not see the mutex re-acquired inside
+  # `cv.wait_for` and reports false races (it flagged resolveWithDeadline, network.cpp, in tls_test).
   tsan:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     needs: build-and-test
     steps:
       - uses: actions/checkout@v4
+      # The 24.04 runner kernel uses 32 bits of mmap ASLR; gcc 13's TSan then dies with "unexpected
+      # memory mapping" before any test runs. 28 bits is what TSan's shadow layout expects.
+      - name: Make ASLR compatible with TSan
+        run: sudo sysctl vm.mmap_rnd_bits=28
       - name: Install dependencies
         run: |
           sudo apt-get update
