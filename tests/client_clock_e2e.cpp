@@ -2,8 +2,8 @@
 // client_clock_e2e — the GAME's world time (`DGS::Client::worldTimeSeconds`) follows `world_node`.
 //
 // The engine already feeds `Client::worldTimeSeconds()` into its planetary system (sun, moon, tides),
-// so this is the number the game draws the world with. It used to be a one-shot anchor from the login
-// that was never corrected and could not learn of a rate change. Against a real `world_node`:
+// so this is the number the game draws the world with: it must follow the node, including rate
+// changes and outages. Against a real `world_node`:
 //
 //   A. before the node is reachable the client says it has NO world time (rather than inventing one);
 //      once it is, it reports the node's time — within a few ms of an independent reference.

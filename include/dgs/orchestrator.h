@@ -260,58 +260,20 @@ namespace DGS
                 static const double dtEst    = evalCfg("EVAL_DT_S",       0.1);
                 static const float  loadTh   = evalCfg("EVAL_LOAD_RAM",   0.80f);
 
-                // ⚠️ THE LOAD SIGNAL WAS BACKWARDS, and it was backwards in a way that made it fire on
-                // the wrong zones. It read:
+                // LOAD = the tick time against its own budget, OR RAM — either is enough. The tick time already
+                // accounts for entities, interest management, validation and broadcast together; RAM is independent
+                // (a zone can run out of memory without missing a tick).
                 //
-                //     load = ramUsage > EVAL_LOAD_RAM && performance < EVAL_LOAD_PERF   (default 0.36)
-                //
-                // `ServerMetrics::performance` is documented "0..1", but what `zone_node` actually puts
-                // in it is THE TICK TIME IN MILLISECONDS (see the end of its main loop). So the second
-                // half of that AND said "and its tick took less than 0.36 ms" — it demanded the zone be
-                // FAST to call it overloaded, and a zone that had genuinely fallen behind, ticking at
-                // 40 ms of its 100 ms budget, was disqualified from splitting by the very fact that it
-                // was struggling.
-                //
-                // It is now the tick time against its own budget (`ZONE_TICK_US`, 100 ms), which is the
-                // one number that already accounts for entities, interest management, validation and
-                // broadcast together. RAM stays as a second, independent signal — a zone can run out of
-                // memory without missing a tick — and they are OR'd, not AND'd: either one is enough.
-                //
-                // THE DEFAULT IS MEASURED, not guessed. One zone, one chunk of 1000 m,
-                // INTEREST_RADIUS_M=500 (so everybody is inside everybody's radius — a crowd, which is
-                // the case that makes a zone split), players injected at 20 Hz, tick time read back out
-                // of its own metrics:
-                //
-                //     players    25     50     60     70     80     100    150    200
-                //     tick p50  3.2   21.3   16.0   55.7  111.3   103.7  308.2  692.7   ms
-                //
-                // Quadratic, and the knee is sharp: 60 players cost 16 ms, 80 cost 111. The first draft
-                // of this used 60 ms, which fires at ~72 players — but a split takes ~30 s to land
-                // (cooldown + settle + spawn) and on that curve a zone at 72 keeps climbing while it
-                // waits. 25 ms fires at ~63 and buys that reaction time. Below ~20 ms the numbers are
-                // in the noise of an idle zone, so there is nothing to gain by going lower.
-                //
-                // ⚠️ Y ES UNA FRACCION DEL PRESUPUESTO, NO UN NUMERO SUELTO. Los 25 ms de la primera
-                // version eran el 25 % de un periodo de 100 ms. Con el tick a 60 Hz el periodo son
-                // 16,6 ms, y 25 ms ya no es "una zona ocupada": es una zona que NO LLEGA — habria
-                // que esperar a que perdiera el ritmo para empezar a partirla, que es justo tarde.
-                // Atado al mismo `ZONE_TICK_US` que usa la zona, el umbral se mueve con el reloj en
-                // vez de quedarse anclado a un periodo que ya no existe. El 70 % deja sitio para los
-                // ~30 s que tarda un split en aterrizar (cooldown + settle + arranque).
+                // The threshold is a FRACTION of `ZONE_TICK_US` (70%), so it moves with the tick rate. The 30% left
+                // is reaction time: a split takes ~30 s to land (cooldown + settle + spawn) and load is quadratic in
+                // a crowd. See docs/history/2026-09-07-orchestrator-load-signal-backwards.md
                 static const float  tickBudgetMs = (float)std::atoi(DGS::envOr("ZONE_TICK_US", "16666")) / 1000.0f;
                 static const float  tickMsTh = evalCfg("EVAL_LOAD_TICK_MS", tickBudgetMs * 0.70f);
 
-                // A third signal, off by default: split at a flat entity count. The tick time above is
-                // self-calibrating and should be preferred; this exists because "no more than N players
-                // per zone" is sometimes a product decision rather than a measurement, and there was no
-                // way to express it — `activeEntities` was only ever read for the MERGE side.
-                // 0 = disabled, and it stays disabled by default even now that the number IS measured
-                // (~64 players in one chunk on this hardware, from the curve above). A flat cap cannot
-                // tell a crowd from a spread-out population: the same 200 players scattered over twenty
-                // chunks cost a fraction of what they cost standing together, and a flat cap would split
-                // zones that are not struggling. The tick time already knows the difference. Set this
-                // only when "no more than N players per zone" is a product rule rather than a capacity
-                // one.
+                // A third signal, off by default: split at a flat entity count. Prefer the tick time (it tells a
+                // crowd from a spread-out population; a flat cap would split zones that are not struggling). This
+                // exists for when "no more than N players per zone" is a PRODUCT rule rather than a capacity one.
+                // 0 = disabled.
                 static const uint32_t entTh = (uint32_t)evalCfg("EVAL_LOAD_ENTITIES", 0.0f);
                 static const double asymmTh  = evalCfg("EVAL_NET_ASYMM",   4.0);
                 static const float  failTh   = evalCfg("EVAL_FAIL_THRESH", 40.0f);
@@ -411,18 +373,9 @@ namespace DGS
                 const bool tickHot = r.tickEWMA      > tickMsTh;              // ms of its 100 ms budget
                 const bool crowded = entTh > 0 && m.activeEntities > entTh;
                 bool load          = ramHot || tickHot || crowded;
-                // ⚠️ THIS SIGNAL FIRED ON EVERY IDLE ZONE, and it is what actually caused the splits
-                // that looked like the load signal working. It was `txEWMA > 0 && txEWMA/(rxEWMA+1) >
-                // 4`, and a ratio of egress to ingress is disproportionate BY DESIGN in a zone: it
-                // receives one transform per player and broadcasts the world to all of them. An idle
-                // zone sending nothing but metrics — a few hundred bytes a second — against an rx of
-                // zero scores a ratio in the hundreds. Measured: a zone with one player and a 0.02 ms
-                // tick was being told to split, repeatedly, until it hit the one-chunk floor.
-                //
-                // The ratio only means anything once the egress is large in absolute terms. The floor
-                // comes from a measurement already in this repo: 64 players cost 2.67 MB/s of egress
-                // before interest management and 0.17 MB/s after. 1 MB/s sits above a healthy busy zone
-                // and below the pathological one.
+                // The egress/ingress ratio is disproportionate BY DESIGN in a zone (one transform in per player,
+                // the world out to all), so it only counts once egress is large in absolute terms (1 MB/s floor).
+                // See docs/history/2026-09-07-orchestrator-txrx-ratio-idle.md
                 static const double asymmMinTx = evalCfg("EVAL_NET_MIN_TX_BPS", 1000000.0f);
                 bool netSaturated  = r.txEWMA > asymmMinTx &&
                                      r.txEWMA / (r.rxEWMA + 1.0) > asymmTh;   // sends far more than it receives
@@ -440,11 +393,8 @@ namespace DGS
                 }
                 else if (load || netSaturated)
                 {
-                    // A zone already at the one-chunk floor cannot be split, so queueing one is not a
-                    // retry — it is a spin. It used to happen on every metrics sample, ten times a
-                    // second, for as long as the zone stayed overloaded. Report the real condition on a
-                    // throttle instead, because THIS is the state an operator has to see: a zone over
-                    // its budget that the cluster cannot help.
+                    // A zone already at the one-chunk floor cannot be split, so queueing one would be a spin. Report
+                    // the real condition on a throttle instead: a zone over its budget that the cluster cannot help.
                     if (atSplitFloor.count(nodeFD))
                     {
                         static const uint64_t sayEveryMs =
@@ -502,19 +452,9 @@ namespace DGS
             /// How many zones are actually SERVING right now — derived from the topology, so it cannot
             /// drift.
             ///
-            /// ⚠️ THIS EXISTS BECAUSE `currentReplicas` LIES, AND LYING ONE WAY IS PERMANENT.
-            /// `currentReplicas` is only incremented by zones the orchestrator SPAWNED itself, but it is
-            /// decremented for EVERY zone that leaves — and a zone can join on its own (the base
-            /// zone-node, or a replica deployed by hand: they simply connect and register through
-            /// `updateNodeTopology`). So the counter drifts downwards and never recovers. Measured with
-            /// a probe: three self-registered zones evicted took it from 1 to **-2**, and it stayed at
-            /// -2 while two healthy zones rejoined. Since `tryMergeDown` and `tryReassign` both guard on
-            /// `currentReplicas <= EVAL_MIN_REPLICAS` (default 1), that silently disabled merging AND
-            /// the handoff-on-failure for the whole cluster, for the life of the process — the exact
-            /// moment a failing zone most needs to be handed over.
-            ///
-            /// The guards want to know "how many zones would still be serving if I gave this one up".
-            /// That is this number, and it is computed from `activeZones`, so no bookkeeping can rot.
+            /// Derived from `activeZones`, not a counter: zones can join on their own (base zone, a replica
+            /// deployed by hand), so a spawn/leave counter drifts. The guards want "how many zones would still be
+            /// serving if I gave this one up". See docs/history/2026-09-03-orchestrator-replica-count-drift.md
             int routableZoneCount() const
             {
                 int n = 0;
@@ -589,15 +529,9 @@ namespace DGS
                 auto it = pendingLifecycle.find(fd);
                 if (it == pendingLifecycle.end()) { pendingLifecycle[fd] = op; return; }
 
-                // ⚠️ MERGE AND SPLIT ON THE SAME ZONE ARE NOT A PRIORITY QUESTION, they are a
-                // CONTRADICTION, and treating them as a priority question meant a zone could never
-                // scale up once it had been idle. `pendingLifecycle` holds one op per fd and MERGE
-                // outranks SPLIT, so a MERGE queued while the zone was empty sat in that slot and every
-                // later SPLIT was silently discarded by the `>` below.
-                //
-                // Measured: 80 players in one zone, shipped defaults, 25 s — the head printed
-                // "Umbral alcanzado ... -> encolado SPLIT" 217 times and spawned ZERO children, while
-                // the queue kept postponing op 1 (merge) inside its settle window.
+                // MERGE AND SPLIT ON THE SAME ZONE ARE A CONTRADICTION, not a priority question: with MERGE
+                // outranking SPLIT, a merge queued while the zone was idle would discard every later SPLIT.
+                // See docs/history/2026-09-07-orchestrator-merge-blocks-split.md
                 //
                 // The newest of the two is the true one: they come from the same evaluation of the same
                 // metrics sample, which chooses one or the other. Crash and reassign still outrank both.
@@ -659,11 +593,9 @@ namespace DGS
 
                 pendingLifecycle.erase(bestFd);
 
-                // ⚠️ THE SETTLE IS FOR SOMETHING THAT HAPPENED. It used to be stamped unconditionally,
-                // so an operation that decided to do NOTHING — `tryMergeDown` returning false because
-                // there is only one zone, which is the common case in a small cluster — still froze that
-                // zone out of the lifecycle for 30 s. A cluster of one zone re-queued that no-op merge
-                // forever and spent its whole life inside a settle window it had earned by doing nothing.
+                // THE SETTLE IS FOR SOMETHING THAT HAPPENED: an operation that decided to do nothing (e.g. a merge
+                // with only one zone) does not freeze the zone out of the lifecycle.
+                // See docs/history/2026-09-07-orchestrator-settle-on-noop.md
                 bool acted = false;
                 switch (bestOp)
                 {
@@ -856,23 +788,13 @@ namespace DGS
                 // one chunk — the head would have no way to tell them apart. A zone down to a single
                 // chunk therefore CANNOT be split, on any axis, and no amount of hardware helps.
                 //
-                // What that costs is a measurement, not an opinion. On this machine, one zone with a
-                // 1000 m chunk and INTEREST_RADIUS_M=500 crosses its tick budget at ~70 players
-                // standing together (60 -> 16 ms, 70 -> 56 ms, 80 -> 111 ms). So the floor reads:
-                // ANY 1000 m OF WORLD HOLDING MORE THAN ~70 PLAYERS IS BEYOND WHAT SPLITTING CAN FIX.
-                // A town square of 500 people needs chunks of about 350 m, and that is a deploy-time
-                // decision (`CHUNK_SIZE_*`) taken before anybody logs in.
+                // So there is a hard capacity per chunk of world: past it, splitting cannot help and the fix is a
+                // smaller `CHUNK_SIZE_*` at deploy time. Lifting it for real means a routing key finer than a chunk
+                // (position in `ZoneQuery`, sub-chunk bounds) — a protocol change, NOT done here.
                 //
-                // Lifting it for real means making the routing key finer than a chunk — position in
-                // `ZoneQuery`, sub-chunk bounds, and every chunk-keyed query along with it. That is a
-                // protocol change and it is NOT done here.
-                //
-                // What IS done here: stop pretending. This used to log one line and return, while
-                // `evaluateServer` re-enqueued the same doomed SPLIT on every metrics sample — a zone
-                // drowning at 700 ms a tick spun the lifecycle queue forever and the only trace was a
-                // line that read like an ordinary skip. Now the zone is marked, the condition is
-                // reported once with what to actually do about it, and no further SPLIT is queued for
-                // it (see `atSplitFloor` in evaluateServer).
+                // The zone is marked (`atSplitFloor` in evaluateServer), the condition is reported once with what to
+                // do about it, and no further SPLIT is queued for it.
+                // See docs/history/2026-09-07-orchestrator-split-floor.md
                 if (width < 1)
                 {
                     if (!atSplitFloor.count(fd))
@@ -930,13 +852,9 @@ namespace DGS
                         {
                             cum += h[b];
 
-                            // ⚠️ THE LAST CHUNK OF BUCKET b, and it has to be the EXACT inverse of the
-                            // zone's `(v - lo) * B / span`. A first version used
-                            // `lo + (b+1)*span/B - 1`, which is off by one chunk: with span=101 and
-                            // B=32, chunk 3 lands in bucket 0 but that formula ends bucket 0 at chunk
-                            // 2 — so part of the bucket's own population fell on the far side of the
-                            // cut it was supposed to be counted for. Measured: a town in chunks 0..10
-                            // was cut at 2 (22/58) instead of 6 (50/30).
+                            // THE LAST CHUNK OF BUCKET b: the EXACT inverse of the zone's `(v - lo) * B / span`, or part of
+                            // the bucket's population falls on the wrong side of the cut.
+                            // See docs/history/2026-09-07-orchestrator-bucket-off-by-one.md
                             const int64_t endOfBucket =
                                 (int64_t)aLo + ((int64_t)(b + 1) * span - 1) / (int64_t)MAX_SPLIT_BUCKETS;
                             if (endOfBucket < aLo || endOfBucket >= aHi) continue;
@@ -1476,12 +1394,8 @@ namespace DGS
                 // Command, would have taken garbage for it.
                 DGS::Command cmd{};
                 cmd.purpose    = DGS::CMD_TRANSFER_SERVER;
-                // ⚠️ EL RANGO COMPLETO, no solo el maximo. Mandar solo el maximo hacia imposible la
-                // FUSION: un superviviente que se queda la region de otro tiene que CRECER, y con un
-                // solo numero la zona no podia saber hasta donde. Medido: tras fusionar, el chunk de
-                // la victima dejaba de tener dueno en cuanto el superviviente mandaba sus siguientes
-                // metricas — `updateNodeTopology` reescribe la caja del head con la que reporta la
-                // zona, y la zona seguia con la suya de siempre. `findTargetNode` devolvia -1.
+                // THE FULL RANGE, not just the maximum: a MERGE survivor must GROW, and with one number the zone
+                // cannot know how far. See docs/history/2026-09-07-split-noop.md
                 cmd.chunkX     = newMax;   // maximo nuevo en `resizeAxis`
                 cmd.chunkY     = newMin;   // minimo nuevo en `resizeAxis`
                 cmd.resizeAxis = axis;

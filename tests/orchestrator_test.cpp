@@ -281,24 +281,17 @@ int main()
     }
 
     // ══ (3b) MERGE AND SPLIT ARE NOT A PRIORITY QUESTION ══════════════════════════════════════
-    // ⚠️ A ZONE COULD NEVER SCALE UP ONCE IT HAD BEEN IDLE. MERGE outranks SPLIT, the queue holds one
-    // operation per zone, and `enqueueLifecycle` kept the higher-priority one — so a MERGE queued
-    // while the zone was empty sat in that slot and every later SPLIT was discarded in silence.
-    //
-    // Measured before the fix: 80 players in one zone with the shipped defaults, 25 seconds. The head
-    // printed "Umbral alcanzado ... -> encolado SPLIT" 217 times and spawned ZERO children.
-    //
-    // They are not a priority question. They are contradictory statements about the same zone made by
-    // the same evaluation of the same metrics sample — "it is idle, drain it" versus "it is drowning,
-    // divide it" — and the newest one is the true one. Crash and reassign still outrank both, which is
-    // what phase (3) above pins.
+    // MERGE and SPLIT on the same zone are contradictory statements made by the same evaluation of the
+    // same metrics sample — "it is idle, drain it" versus "it is drowning, divide it" — and the newest
+    // one is the true one. Crash and reassign still outrank both (phase 3 pins that).
+    // See docs/history/2026-09-07-orchestrator-merge-blocks-split.md
     {
         DGS::TCPSocket s3b;
         DGS::Orchestrator mx(s3b);
         FakeZone A = makeZone(mx, 600, 649);
         FakeZone B = makeZone(mx, 650, 699);   // a neighbour, so a MERGE would have somewhere to go
 
-        // The order that used to fail: idle first, then loaded.
+        // The order that matters: idle first, then loaded.
         mx.enqueueLifecycle(A.orchFd, DGS::LifecycleOp::LIFECYCLE_MERGE);
         mx.enqueueLifecycle(A.orchFd, DGS::LifecycleOp::LIFECYCLE_SPLIT);
         mx.processLifecycleQueue();
@@ -322,16 +315,11 @@ int main()
     }
 
     // ══ (3c) THE CUT FOLLOWS THE PEOPLE, NOT THE BOX ══════════════════════════════════════════
-    // A zone splits because of the players in it, and players are not spread evenly across its box.
-    // The orchestrator used to know only the box and one entity COUNT, so it cut down the geometric
-    // middle: with a town in chunks 0..10 of a 0..100 zone the cut landed at 50, the child got 51..100
-    // — empty — and the parent kept every single player. It cost a process and relieved nothing, and
-    // it took about five generations (~2.5 min at one split per 30 s) to walk the cut down to them.
-    //
-    // Zones now report a coarse population histogram per axis and the cut goes where the population
-    // divides in half. The two halves of this phase are each other's counter-proof: the SAME code on a
-    // skewed population must answer near the crowd and on a flat one must answer near the middle. One
-    // of them alone would pass on a constant.
+    // A zone splits because of the players in it, and players are not spread evenly across its box:
+    // zones report a coarse population histogram per axis and the cut goes where the population divides
+    // in half. The two halves of this phase are each other's counter-proof: the SAME code on a skewed
+    // population must answer near the crowd and on a flat one near the middle. One alone would pass on a
+    // constant. See docs/history/2026-09-07-orchestrator-geometric-cut.md
     {
         DGS::TCPSocket s3c;
         DGS::Orchestrator pc(s3c);
@@ -399,11 +387,9 @@ int main()
         check(justAfter == S.orchFd,
               "3d · tras la fusion, el superviviente cubre la region de la victima");
 
-        // ⚠️ Y ESTO ES LO QUE HACE QUE DURE. Anotarlo en la topologia del head no basta: a los 100 ms
-        // llega la siguiente muestra de metricas y `updateNodeTopology` reescribe la caja del head con
-        // la que reporta la zona. Si a la zona no se le dice que ha crecido, reporta la suya de
-        // siempre y la region de la victima se queda SIN DUENO — medido antes de arreglarlo:
-        // `findTargetNode` devolvia -1.
+        // AND THIS IS WHAT MAKES IT STICK: noting it in the head's topology is not enough — the next metrics
+        // sample (100 ms later) overwrites the head's box with what the zone reports, so the zone itself has
+        // to be told it grew, or the victim's region is left WITHOUT AN OWNER.
         int32_t rMin = 0, rMax = 0;
         const bool told = readResizeRange(S, rMin, rMax);
         std::printf("    al superviviente se le manda el rango [%d..%d] (told=%d)\n", rMin, rMax, (int)told);
@@ -623,10 +609,8 @@ int main()
         m.node.chunkYMin = 0; m.node.chunkYMax = 99;
         m.node.chunkZMin = 0; m.node.chunkZMax = 99;
         m.node.port = A.port;
-        // ⚠️ `performance` is the TICK TIME IN MILLISECONDS, not the 0..1 the struct comment claims.
-        // This line used to read 0.01f "way over every threshold", which under the old inverted signal
-        // (`performance < EVAL_LOAD_PERF`) meant an idle 0.01 ms tick counted as overloaded. 90 ms of a
-        // 100 ms budget is what an actually struggling zone looks like.
+        // `performance` is the TICK TIME IN MILLISECONDS. 90 ms of a 100 ms budget is what an actually
+        // struggling zone looks like.
         m.ramUsage = 0.99f; m.performance = 90.0f;    // out of RAM AND missing its tick budget
         m.failedTransfers = 10000;                    // and failing hard
         m.bytesTx = 1000000; m.bytesRx = 1;
@@ -648,17 +632,10 @@ int main()
     }
 
     // ══ (9) REPLICA ACCOUNTING: it must not rot, because the rot is silent and permanent ═════
-    // Found by this file, and it is the reason phase (4) failed the first time it ran.
-    // `currentReplicas` is only incremented by zones the orchestrator SPAWNED, but decremented for
-    // every zone that leaves — and a zone can join on its own (the base zone-node, or a replica
-    // deployed by hand: they connect and register through `updateNodeTopology`). Measured with a probe
-    // before the fix: three self-registered zones evicted took the counter from 1 to **-2**, and it
-    // stayed at -2 while healthy zones rejoined. Both `tryMergeDown` and `tryReassign` guard on it
-    // against `EVAL_MIN_REPLICAS` (default 1), so once it rotted the cluster could never merge NOR hand
-    // over a failing zone again — for the life of the process, and precisely when it matters most.
-    //
-    // The guards now ask the topology instead (`routableZoneCount()`), which is derived and cannot
-    // drift. The counter is still reported outward, so it is also kept out of negative territory.
+    // `currentReplicas` cannot be trusted for the guards (zones may join on their own), so they ask the
+    // topology (`routableZoneCount()`), which is derived and cannot drift. The counter is still reported
+    // outward, so it is also kept out of negative territory.
+    // See docs/history/2026-09-03-orchestrator-replica-count-drift.md
     {
         DGS::TCPSocket sAcc;
         DGS::Orchestrator acc(sAcc);

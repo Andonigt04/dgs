@@ -1,11 +1,6 @@
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// ⚠️ This used to not be a test: it wrote 10 entries, slept 100 ms and did `return 0` without ever
-// reopening the file. If the logger had written NOTHING it would still have come out green — hence
-// CI's `timeout 5 ./logger_test || true`.
-//
-// And there was a second reason it could not check anything: `Logger` opens in APPEND mode and the
-// test always wrote to `server_logs.csv` in the current directory, so rows piled up between runs and
-// counting was impossible. It now uses its own file, removed before starting.
+// Uses its own file, removed before starting (`Logger` opens in APPEND mode).
+// See docs/history/2026-09-03-tests-that-could-not-fail.md
 //
 // What is checked is what the logger actually promises: that the header is there, that EVERY entry
 // arrives, IN ORDER, and with the fields it was given (not defaulted zeros).

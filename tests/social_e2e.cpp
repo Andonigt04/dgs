@@ -143,16 +143,9 @@ int main(int argc, char** argv)
         DGS::Packet rec;
 
         // ── Guild membership, and who is on which connection ────────────────────────────────
-        // ⚠️ GUILD CHAT USED TO GO TO EVERY PLAYER ONLINE, and this test pinned that: it sent a guild
-        // message with no guild in existence and asserted a stranger received it. That is not a
-        // bandwidth question but a privacy one — a guild's conversation handed to everybody — and the test
-        // was green throughout.
-        //
-        // Two things have to be true before B can hear A now, and the second is a documented limit
-        // rather than a design: they must share a guild, and B must have SPOKEN at least once. The
-        // social node learns which uuid is behind a connection from the chat it sends, because that is
-        // what the protocol already carries; a connection that has only listened is unknown, and an
-        // unknown connection is not given a guild's conversation.
+        // Two things have to be true before B can hear A's guild chat: they share a guild, and B has SPOKEN
+        // at least once (the social node learns who is behind a connection from the chat it sends; an unknown
+        // connection is not given a guild's conversation). See docs/history/2026-09-07-guild-chat-leak.md
         {
             DGS::SocialDelta j{};
             j.kind = DGS::SOCIAL_GUILD_JOIN; j.scopeUuid = 100; j.targetUuid = 1;
@@ -177,9 +170,8 @@ int main(int argc, char** argv)
         const bool gotFirst = receiveType(B, 1500, rec) == DGS::PKT_CHAT;
         check(gotFirst, "a guild chat from A reaches B, who is in the guild");
 
-        // ⚠️ ONLY UNPACK WHAT ARRIVED. This used to unpack unconditionally, so the FIRST failure threw
-        // `Packet read overflow` out of `main` and the process ABORTED — every later check silently
-        // never ran, and the output ended in a core dump instead of a verdict.
+        // ONLY UNPACK WHAT ARRIVED: unpacking unconditionally would throw on the first failure and abort the
+        // process before the later checks run.
         const uint64_t seq1 = gotFirst ? rec.unpackChatMessage().seq : 0;
 
         // (1b) ...and it does NOT come back to A.

@@ -98,10 +98,8 @@ namespace DGS
         // colada no se deshace. Esa asimetria ya existia en el validador y no la alcanzaba nadie: la
         // zona ponia `kind = 0` en todas sus peticiones. Esto es lo que la conecta.
         PKT_ACTION          = 23,
-        // ⚠️ LA RESPUESTA, que no existia. El cliente pedia algo y no se enteraba NUNCA de si habia
-        // ocurrido: si el servidor decia que no, el objeto se quedaba puesto en su pantalla y en la de
-        // nadie mas. Dos mundos distintos y ni un mensaje. Una peticion sin respuesta no es una
-        // peticion, es una esperanza.
+        // THE ANSWER to a player's request: without it a rejected placement stays on the requester's
+        // screen and nobody else's. See docs/history/2026-09-07-player-actions-path.md
         PKT_ACTION_ACK      = 24,
         // LATENCIA A LA ZONA (UDP). El cliente manda un PING (secuencia + su reloj) y la zona devuelve
         // el MISMO payload como PONG, sellado como todo lo demas de ese plano. El cliente resta su
@@ -109,12 +107,9 @@ namespace DGS
         // otro cable). La zona no guarda nada ni contesta a quien no puede abrir el sello.
         PKT_PING            = 25,
         PKT_PONG            = 26,
-        // LA ZONA CONTESTA a un PKT_OBSERVE. Hasta ahora el viewer contaba las SUBSCRIPCIONES por lo
-        // que ENVIABA, y un token distinto (o una zona que lo exige y no lo tiene) rechazaba en
-        // silencio: la zona logueaba "observer REJECTED" en SU stdout y el viewer seguia diciendo
-        // "observing N". `accepted=1` + `leaseMs` lo cierra: el viewer solo cuenta lo que la zona
-        // le confirma, y sabe cuanto tarda en re-subscribirse. `reason` es para el que mira:
-        // "no token" / "token" / "limit".
+        // THE ZONE ANSWERS a PKT_OBSERVE: the viewer counts only what the zone confirms (`accepted=1` +
+        // `leaseMs`, so it knows when to re-subscribe). `reason` is for humans: "no token" / "token" /
+        // "limit". See docs/history/2026-09-04-observer-unauthenticated.md
         PKT_OBSERVE_ACK     = 27,
         // EL HEAD PIDE A UNA ZONA QUE AMPLIE SU CAJA hasta cubrir un chunk que nadie cubre, y le
         // contesta la ruta al cliente EN EL MISMO instante (el head optimiza su copia de la caja).
@@ -169,14 +164,10 @@ namespace DGS
         STATE_EMITTING      = 1 << 4,
         STATE_CONSUMABLE    = 1 << 5,
 
-        /// ⚠️ THE WORLD OWNS THIS, NOT A CLIENT — and without it a world could not contain objects.
-        ///
-        /// Every entity is leased to whoever reports it, and `zone_node`'s GC purges anything it has
-        /// not heard from within `ENTITY_LEASE_MS` (3 s by default). For a player who disconnects that
-        /// is exactly right. For a crate on the ground it is fatal: nothing reports a crate, so it
-        /// evaporates three seconds after it appears. Measured — three `ENT_ITEM`s placed once and
-        /// never touched again were served for 3 s and then gone, and a zone that restored them from
-        /// the database lost them again just as fast.
+        /// THE WORLD OWNS THIS, NOT A CLIENT. Every entity is leased to whoever reports it, and the zone's
+        /// GC purges anything not heard from within `ENTITY_LEASE_MS` — right for a player who disconnects,
+        /// fatal for a crate on the ground, which nothing reports.
+        /// See docs/history/2026-09-07-world-objects-not-persisted.md
         ///
         /// An entity carrying this bit is exempt from the lease GC. It is still broadcast, still
         /// persisted, still handed over when it crosses a border — it simply does not need anybody to
@@ -228,10 +219,8 @@ namespace DGS
         uint8_t     data[MAX_ENTITY_DATA];
     };
 
-    // Which axis a CMD_TRANSFER_SERVER resize applies to. A split used to be able to cut on X and
-    // nothing else, so a zone could only ever become a thinner and thinner SLAB: fifty players in one
-    // place on the same X band could not be separated no matter how many times it scaled up. The cut
-    // now goes along whichever axis is longest, which is what turns repeated splits into a grid.
+    // Which axis a CMD_TRANSFER_SERVER resize applies to: whichever is longest, so repeated splits make
+    // a grid instead of thinner and thinner slabs. See docs/history/2026-09-07-split-noop.md
     enum ResizeAxis : uint8_t
     {
         AXIS_X = 0,
@@ -288,10 +277,8 @@ namespace DGS
     {
         ZoneInfo node;          // zones (by bounds + addr:port; `fd` does not travel)
         float    ramUsage;      // 0..1
-        // ⚠️ NOT 0..1, whatever this said for a long time: `zone_node` puts THE TICK TIME IN
-        // MILLISECONDS here, measured against its own `ZONE_TICK_US` budget (100 ms). The comment
-        // being wrong is not cosmetic — the orchestrator's load signal was written to match it and
-        // ended up demanding that a zone be FAST before it would call it overloaded.
+        // NOT 0..1: `zone_node` puts THE TICK TIME IN MILLISECONDS here, measured against its own
+        // `ZONE_TICK_US` budget. See docs/history/2026-09-07-orchestrator-load-signal-backwards.md
         float    performance;   // tick time in ms
         uint64_t startTimeS;    // node start epoch (tells a fresh node from a healthy one, §4.6 bug 5)
         uint64_t bytesRx;       // bytes received since start-up
@@ -348,11 +335,7 @@ namespace DGS
         int32_t  chunkX, chunkY, chunkZ;
         uint32_t fromZone;      // zone that gave it up (debug/audit)
         uint32_t toZone;        // destination zone (0 = let the head resolve it by chunk)
-        // ⚠️ THE HANDOFF USED TO BE FIRE-AND-FORGET, AND IT LOST ENTITIES. The ceding zone sent the
-        // reassign plus the state and erased the entity IMMEDIATELY — ignoring both send results — so
-        // a head that was down, reconnecting, or simply unable to route the chunk (`targetFD = -1`,
-        // which it drops in silence) meant the entity ceased to exist anywhere. Nobody owned it, no
-        // counter moved, and nothing in the logs said so.
+        // Handoff ack (at-least-once; see docs/history/2026-09-04-handoff-ack.md):
         //   0 = REQUEST   zone -> head    "take this entity off my hands"
         //   1 = ACCEPTED  head -> zone    "it is routed to its new owner; you may let go"
         //   2 = NO OWNER  head -> zone    "no zone covers that chunk; KEEP it"

@@ -1,10 +1,9 @@
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 // login_node — the front door, for real.
 //
-// `tools/fake_login_api` accepted every password: it existed to test connection and replication, and
-// everything it handed out (a session, its UDP key, the group key, the world clock) a client needs. This
-// node hands out the same — but only to an account that proves its password, and the session it issues
-// is the ACCOUNT's identity, which the rest of the cluster now enforces:
+// Hands out what a client needs (a session, its UDP key, the group key, the world clock) — only to an
+// account that proves its password (`tools/fake_login_api` is the test-only stand-in that accepts any).
+// The session it issues is the ACCOUNT's identity, which the rest of the cluster enforces:
 //   · the session id IS the account's uuid, and the UDP session key derived from it is what the zone
 //     checks every uplink against (zone_node "WHO IS TALKING") — a player speaks only for itself;
 //   · a TICKET (ticket.h) for the TCP player ports (social chat), signed with the cluster secret.

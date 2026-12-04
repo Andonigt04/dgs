@@ -19,9 +19,8 @@ What must hold in EVERY phase is the zone's own job: its broadcast keeps flowing
 baseline rate. Its dependencies failing is allowed to cost validation and routing, never the game
 plane. After `recovered` the zone must reconnect to the head by itself.
 
-`head-down` is the regression for the zone-tick freeze fixed alongside this script: the zone used to
-reconnect to the head with an unbounded blocking loop INSIDE its tick, so a head outage stopped the
-broadcast entirely.
+`head-down` is the regression for the zone-tick freeze on a head outage (the zone must keep
+broadcasting while the head is gone): docs/history/2026-11-28-head-reconnect-stops-tick.md
 
     python3 tools/chaos/toxiproxy_chaos.py --build build
 Exit status non-zero on any failed phase. Needs toxiproxy-server (tools/ci/install_tools.sh).

@@ -259,11 +259,11 @@ int main(int argc, char** argv)
               "without subscribing, the viewer receives NOTHING (the feed is not open to all)");
 
         // ══ (0b) A WRONG TOKEN IS STILL NOTHING ═══════════════════════════════════════════════
-        // The observer feed is every entity's position, ten times a second — the exact thing a
-        // wallhack wants — and it used to be handed to anyone who sent one byte. Asking with the
-        // wrong secret must be worth exactly as much as not asking at all. Phase (1) below, which
-        // asks with the RIGHT one and does see the world, is this check's positive control: without
-        // it, "sees nothing" would also pass on a zone whose broadcast was simply broken.
+        // The observer feed is every entity's position, ten times a second — the exact thing a wallhack
+        // wants. Asking with the wrong secret must be worth exactly as much as not asking at all.
+        // Phase (1) below, which asks with the RIGHT one and does see the world, is this check's
+        // positive control: without it, "sees nothing" would also pass on a zone whose broadcast was
+        // simply broken.
         for (int i = 0; i < 4; ++i) { subscribe(viewer, "wrong-token");
                                       sendPlayer(player, 9001, 10, 100.0f);
                                       std::this_thread::sleep_for(std::chrono::milliseconds(80)); }
@@ -349,10 +349,9 @@ int main(int argc, char** argv)
                   "the zone broadcasts at its nominal 10 Hz, not at whatever its blocking waits allow");
 
             // ── And what each of those datagrams COSTS ──────────────────────────────────────────
-            // Measured at the far end of a real zone, not on a struct in this process. The broadcast
-            // used to send `sizeof(EntityTransfer)` — 4160 B, of which 4096 was the empty `data[]` —
-            // to every client, every tick, with an N x N fan-out. `wire_test` pins the encoder; this
-            // pins the thing that actually leaves the socket, which is what a player's line pays for.
+            // Measured at the far end of a real zone, not on a struct in this process: `wire_test` pins the
+            // encoder, this pins what actually leaves the socket (what a player's line pays for).
+            // See docs/history/2026-09-04-broadcast-full-struct.md
             const double avg = snapshots > 0 ? (double)rxBytes / snapshots : 0.0;
             std::printf("    average datagram from the zone: %.0f B (the raw struct is %zu B)\n",
                         avg, sizeof(DGS::EntityTransfer));
@@ -387,10 +386,8 @@ int main(int argc, char** argv)
         // Stop re-subscribing and let the lease run out.
         std::this_thread::sleep_for(std::chrono::milliseconds(2000));   // OBSERVER_LEASE_MS = 1500
 
-        // ⚠️ DRAIN FIRST. While that sleep ran, nobody was reading, so the kernel queued every
-        // datagram the zone sent BEFORE the lease expired. Counting without draining measured that
-        // backlog and reported the lease as broken — the first version of this check failed for that
-        // reason alone. Only what arrives AFTER the queue is empty says anything.
+        // DRAIN FIRST: while the sleep ran nobody was reading, so the kernel queued every datagram sent
+        // BEFORE the lease expired. Only what arrives AFTER the queue is empty says anything.
         const int backlog = drain(viewer);
 
         for (int i = 0; i < 5; ++i) { sendPlayer(player, 9002, 20, 300.0f);

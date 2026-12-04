@@ -32,10 +32,9 @@ namespace DGS
             bool send(const std::string& address, int port, const uint8_t* data, size_t size);
             /// Sends bytes that are ALREADY sealed (or that must not be sealed at all).
             ///
-            /// A zone's broadcast is one payload to N recipients. Sealing inside `send` would encrypt
-            /// the same frame once per recipient — measured at +37 % of loop time at 256 players —
-            /// and would throw away the serialise-once-per-tick property the capacity figures rest on.
-            /// So the zone seals each frame once with `sealForUdp` and sends the result to everybody.
+            /// A zone's broadcast is one payload to N recipients: sealing inside `send` would encrypt the same
+            /// frame once per recipient and lose serialise-once-per-tick. So the zone seals each frame once with
+            /// `sealForUdp` and sends the result to everybody.
             bool sendRaw(const std::string& address, int port, const uint8_t* data, size_t size);
             /// Several ALREADY-SEALED datagrams to one destination in as few syscalls as possible
             /// (`sendmmsg`, 64 per call), the destination resolved once. The zone's broadcast is N×M
@@ -93,15 +92,10 @@ namespace DGS
 
             /// Connects with a DEADLINE. `timeoutMs <= 0` means blocking (raw kernel behaviour).
             ///
-            /// ⚠️ THE DEADLINE IS NOT DECORATION. A blocking `::connect` against a service that LISTENS
-            /// but does not accept — a full accept queue, which is exactly what an overloaded node has —
-            /// does not fail: the kernel drops the SYN and retries with backoff for ~127 s
-            /// (`tcp_syn_retries` = 6). Measured with a probe: with backlog 10 and nobody accepting, the
-            /// first 11 `connect` calls take 0.1 ms each and the TWELFTH was still blocked after 50 s.
-            /// Inside a node's loop that freezes the whole tick: no metrics, no heartbeats, no broadcast
-            /// to clients. The head goes blind EXACTLY when something is wrong. A refused connect (RST)
-            /// does return fast, which is why the "validator switched off" case tested fine and this one
-            /// stayed invisible.
+            /// THE DEADLINE IS NOT DECORATION: a blocking `::connect` to a service that listens but does not
+            /// accept (a full accept queue — an overloaded node) does not fail, the kernel retries the SYN for
+            /// ~127 s. Inside a node's loop that freezes the tick exactly when something is wrong.
+            /// See docs/history/2026-09-03-validator-circuit-breaker.md
             bool connect(const std::string& address, int port, int timeoutMs = 3000);
 
             bool send(int fd, const uint8_t* data, size_t size);
@@ -110,10 +104,8 @@ namespace DGS
             /// on), with NO framing: feed them to a `PacketFramer`. @return >0 bytes, 0 the peer is
             /// gone (close or a fatal error), -1 nothing available right now.
             ///
-            /// For event loops. `receive` reads a whole frame and blocks until it has it, so a peer
-            /// that sends half a frame and holds the connection freezes any single-threaded loop that
-            /// calls it — measured on the head: 5 bytes from one unauthenticated connection stopped it
-            /// answering anybody, indefinitely.
+            /// For event loops: `receive` reads a whole frame and blocks until it has it, so a peer that sends
+            /// half a frame would freeze a single-threaded loop. See docs/history/2026-11-28-slowloris-half-frame.md
             int receiveSome(int fd, uint8_t* buffer, size_t size);
 
             /// The LOCAL address of an accepted connection — i.e. the address the peer used to reach
@@ -172,11 +164,8 @@ namespace DGS
 
     /// Adopts a UDP key handed out at RUNTIME, which is how a client is supposed to get one.
     ///
-    /// ⚠️ EVERY KEY USED TO COME FROM THE ENVIRONMENT, and that is fine for a node started by an
-    /// operator and wrong for a player. A session key exists so that what one player says about
-    /// themselves is not readable by the player next to them; handing it out through `DGS_UDP_SESSION`
-    /// means it is decided before the process starts and shared by everyone who can read the unit file.
-    /// The login response is where it belongs, and this is what lets the client take it from there.
+    /// Environment keys suit a node started by an operator, not a player: a session key must be the
+    /// player's own, handed out by the login response. See docs/history/2026-09-07-login-keys-discarded.md
     ///
     /// `session` 0 is the GROUP key — the zone's broadcast, which every client must be able to open, so
     /// a client typically adopts two: the group key to read the world and its own to write to it.
@@ -209,9 +198,8 @@ namespace DGS
     /// is then a copy of the input, so a caller can always send `out` and be correct either way).
     bool sealForUdp(const uint8_t* data, size_t size, std::vector<uint8_t>& out);
 
-    /// What `size` bytes of payload actually cost on the wire. The node's own `bytesTx` used to count
-    /// the PLAINTEXT, so once encryption was switched on its bandwidth metric under-reported by 28
-    /// bytes per datagram — a capacity number quietly measuring something other than the wire.
+    /// What `size` bytes of payload actually cost on the wire (nonce, tag, session header included):
+    /// what bandwidth metrics must count. See docs/history/2026-09-04-udp-bytes-tx-plaintext.md
     size_t udpWireSize(size_t size);
 
     /// Was this `receive` truncated? (§4.6 bug 6)

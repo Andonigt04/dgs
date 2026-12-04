@@ -70,19 +70,9 @@ static void sendEntity(DGS::TCPSocket& s, uint32_t uuid)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// PART TWO: a LIVE database, and the half of "persistence" that did not exist.
-//
-// Everything above tests that an outage does not kill the node. It says nothing about whether the data
-// ever reaches Mongo, or whether it can be got back — and it could not: the node ONLY EVER WROTE.
-// `insert_one` and nothing else; no `find` anywhere in the repository. A persistence node that cannot
-// restore anything is not persisting, it is discarding slowly.
-//
-// Measured against a live Mongo before any of this was written, and each one is now fixed above:
-//   · six updates of ONE entity left SIX documents (insert per update, no upsert);
-//   · the collection had only the `_id_` index, so a lookup by uuid was a full scan;
-//   · no document carried a timestamp, so "the latest" was not even expressible;
-//   · `stats` — health, speed, damage — were never stored at all. An entity restored from the
-//     database came back at zero health. Only reading one back could show that.
+// PART TWO: a LIVE database — does the data reach Mongo, and can it be got back? One document per
+// entity (upserted), indexed by uuid, timestamped, with its stats.
+// See docs/history/2026-09-04-persistence-upsert-and-stats.md
 //
 // THE DECISIVE POINT IS THE RESTART. The node is stopped and a NEW PROCESS is started before the read,
 // so what comes back cannot be anything this run held in memory. Without that, an in-process cache

@@ -1,23 +1,15 @@
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// s1_jitter_e2e — el anti-trampas castigaba la CONEXION, no la velocidad.
+// s1_jitter_e2e — S1 must judge the SPEED, not the connection.
 //
-// S1 mide `dt` entre las LLEGADAS de dos datagramas y concede `maxSpeed * dt + 1 m`. Es razonable
-// mientras los paquetes lleguen repartidos; deja de serlo en cuanto se agolpan, que es lo que hacen en
-// cuanto la maquina o la red se ocupan. Dos paquetes que llegan con 5 ms de diferencia reciben un
-// margen de `150 * 0.005 + 1 = 1,75 m` — y el jugador, que en ese rato ha andado lo que andaba, es
-// rechazado por un salto que no ha dado.
-//
-// Medido en el repo antes de esto: en una maquina ociosa 0 de 20 pasos legitimos rechazados; bajo la
-// suite entera, 8 de 20. El mismo jugador, el mismo movimiento, distinto rechazo segun lo ocupada que
-// estuviera la maquina del SERVIDOR. Eso no es anti-trampas, es una loteria.
+// Packets that bunch up (busy machine or network) must not be rejected for jumps the player did not
+// make. See docs/history/2026-09-07-s1-judged-the-connection.md
 //
 // Este test no espera a que la maquina se ponga nerviosa: PROVOCA el agolpamiento. Manda pasos
 // identicos con los huecos alternando 5 ms y 95 ms — el mismo ritmo medio, la misma velocidad media,
 // la misma distancia total. Un filtro que juzgue por llegada rechaza justo la mitad.
 //
-// ⚠️ Y NO SE MIDE DONDE ACABA, que fue mi primer intento y daba verde sin arreglar nada. Un paso
-// rechazado no se pierde: la referencia no avanza, y el primer paquete de la racha siguiente trae un
-// hueco grande, cubre la distancia acumulada y ENTRA. El jugador llega donde tenia que llegar.
+// WHERE THE PLAYER ENDS UP IS NOT THE MEASURE: a rejected step is not lost (the reference does not
+// advance, and the next packet covers the accumulated distance), so the player arrives anyway.
 //
 // Lo que se rompe es el CAMINO. Con las rachas, el mundo no ve a alguien andando: ve a alguien
 // apareciendo veinte metros mas alla cada doscientos milisegundos. Los demas jugadores lo ven dar
@@ -25,8 +17,7 @@
 // cuantos de sus pasos LLEGO A ENSENAR el mundo.
 //
 //   A. los dos llegan donde tenian que llegar: al de las rachas no se le castiga por su red.
-//   C. Y LLEGAN POR EL FILTRO, no rodeandolo: una rafaga sin dormir ya no compra distancia. Esta es
-//      la fase que de verdad muerde, y salio buscando la otra.
+//   C. AND THEY ARRIVE THROUGH THE FILTER, not around it: a burst without sleeping buys no distance.
 //   B. Y LA CONTRAPRUEBA, que es la que impide "arreglarlo" abriendo la mano: un tramposo de verdad
 //      —que se teletransporta— sigue rechazado. Sin esta, subir el margen hasta que nadie se queje
 //      pasaria el test A y dejaria el filtro inservible.
@@ -279,13 +270,10 @@ int main(int argc, char** argv)
                 nEven, nBursty, kSteps);
     std::printf("    y donde acabaron: %.1f y %.1f (esperado %.1f — los dos llegan, ese no es el fallo)\n",
                 xEven, xBursty, expected);
-    // ⚠️ CONTAR POSICIONES NO SIRVE PARA JUZGAR EL FILTRO, y lo apunto porque me costo dos intentos
-    // descubrirlo. La zona difunde a 10 Hz; el que va en rachas solo cambia de sitio cinco veces por
-    // segundo A OJOS DE ESA DIFUSION, porque sus cuatro pasos ocurren en tres milisegundos. Sale 12
-    // contra 6 con el filtro roto Y con el arreglado: eso mide la frecuencia de la zona, no S1.
-    //
-    // Lo que si es del filtro es que los dos LLEGUEN — y, sobre todo, la fase C: que lleguen POR el
-    // filtro y no rodeandolo. Antes, el de las rachas llegaba porque `dt = 0` le daba paso libre.
+    // COUNTING POSITIONS DOES NOT JUDGE THE FILTER: the zone broadcasts at its own rate, so the burst
+    // player only changes place a few times a second in that broadcast whatever S1 does — that measures
+    // the zone's rate, not S1. What belongs to the filter is that both ARRIVE, and phase C: through the
+    // filter, not around it (`dt = 0` must not be a free pass).
     std::printf("    (las posiciones son el techo de difusion de la zona, no una medida del filtro)\n");
     check(std::fabs(xEven - expected) < 1.0f,
           "A · el jugador con la red tranquila llega donde tenia que llegar");

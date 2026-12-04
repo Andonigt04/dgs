@@ -1,28 +1,16 @@
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// ⚠️ This used to not be a test: it enqueued 10 tasks that printed, slept 100 ms and did `return 0`.
-// If the pool had dropped EVERY task it would still have come out green. Which is why in CI it lived
-// as `timeout 5 ./thread_pool_test || true` — a verdict nobody looks at.
-//
-// What is checked now, and why it matters:
+// What is checked, and why it matters:
 //   · that the DESTRUCTOR DRAINS the queue. `Logger` enqueues every line into a 1-thread pool and never
 //     flushes explicitly: if destroying the pool dropped what was pending, the server would lose the
-//     last log entries exactly as it shuts down, which is when they matter most.
-//   · that the workers run CONCURRENTLY. With a single thread doing everything this is not a pool, and
-//     a test that only counted finished tasks would not notice the difference.
+//     last log entries exactly as it shuts down.
+//   · that the workers run CONCURRENTLY. With a single thread doing everything this is not a pool.
 // No guessed sleeps: everything is measured after destroying the pool, a real synchronisation point.
 //
-// ⚠️ THE CONCURRENCY CHECK USED TO BE A COIN FLIP. It ran 500 trivial tasks and asserted that more
-// than one thread id had appeared. That asserts a SCHEDULING OUTCOME, not a property of the pool: the
-// tasks take under a microsecond, so one worker draining the whole queue while its colleagues never
-// wake is perfectly correct behaviour. It produced an unexplained red under load — and pinning the
-// process to a single core reproduced it **40 times out of 40**, which is what identified it: the
-// pool was never at fault, the test was measuring the machine.
-//
-// The barrier below makes the requirement ENFORCEABLE instead of lucky: each task blocks until
-// `kWorkers` distinct threads have arrived. If the pool really can run four tasks at once they all
-// arrive and it is deterministic even on one core (a blocked worker occupies no CPU); if it cannot,
-// the deadline expires and it goes red for the right reason. It is also a STRONGER claim than the
-// old one — thread ids differing over time does not prove anything ran at the same time.
+// The concurrency check is a BARRIER, not "more than one thread id appeared" (that would assert a
+// scheduling outcome): each task blocks until `kWorkers` distinct threads have arrived. If the pool
+// can run four tasks at once it is deterministic even on one core (a blocked worker occupies no CPU);
+// if it cannot, the deadline expires and it goes red for the right reason.
+// See docs/history/2026-09-03-tests-that-could-not-fail.md
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 #include "include/dgs/thread_pool.h"
 

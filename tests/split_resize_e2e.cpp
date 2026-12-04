@@ -227,10 +227,9 @@ int main(int argc, char** argv)
         setenv("CHUNK_SIZE_Y", "1000.0", 1);
         setenv("CHUNK_SIZE_Z", "1000.0", 1);
         setenv("ENTITY_LEASE_MS", "60000", 1);   // long: the GC is not the subject
-        // ⚠️ EL TECHO DE VELOCIDAD ES DEL SERVIDOR, y estas fases mueven entidades a sitios muy lejanos a
-        // proposito (otro chunk, otra region) porque el sujeto es el traspaso o la lease, no S1. Antes
-        // colaba porque S1 tenia una puerta de atras —`dt > 2 s -> pasa`— que se ha cerrado: esperar ya
-        // no compra un teletransporte. Asi que el permiso se pide donde corresponde, al despliegue.
+        // THE SPEED CAP IS THE SERVER'S, and this test crosses borders on purpose with jumps no player
+        // would make, so the deployment raises it (`CLIENT_MAX_SPEED_MPS`), not the client.
+        // See docs/history/2026-09-07-client-declared-stats.md
         setenv("CLIENT_MAX_SPEED_MPS", "1000000", 1);
         setenv("HANDOFF_RETRY_MS", "300", 1);
         setenv("ZONE_PERSIST_MS", "0", 1);
@@ -272,16 +271,12 @@ int main(int argc, char** argv)
     check(askedAfter > 0, "an entity in the ceded half IS handed off — the split moves players");
 
     // ══ C. UN RESIZE ES AUTORITATIVO, TAMBIEN PARA CRECER ═══════════════════════════════════════
-    // Esta fase decia lo contrario: "un resize solo puede encoger". Era una defensa razonable contra
-    // que dos zonas reclamaran los mismos chunks... y hacia IMPOSIBLE la fusion, que es justo lo
-    // contrario de un split: un superviviente que se queda la region de otro tiene que CRECER.
-    // Medido antes de cambiarlo: cien milisegundos despues de fusionar, `findTargetNode` devolvia -1
-    // para la region de la victima — el head anotaba la union en su topologia y la siguiente muestra
-    // de metricas la reescribia con la caja que la zona seguia teniendo.
+    // A resize may GROW: a merge survivor takes over the victim's region.
+    // See docs/history/2026-09-07-split-noop.md
     //
-    // Quien decide las cajas es el HEAD: es el unico que ve la topologia entera. Que no reparta cajas
-    // solapadas se comprueba ALLI (`orchestrator_test` 3e: una union que no es un rectangulo no se
-    // fusiona). Aqui la zona solo rechaza lo que no tiene sentido en si mismo.
+    // The HEAD decides boxes (it sees the whole topology); that it never hands out overlapping ones is
+    // checked THERE (`orchestrator_test` 3e: a union that is not a rectangle is not merged). Here the zone
+    // only rejects what makes no sense by itself.
     sendResize(kBoxMax + 100, DGS::AXIS_X, 0);
     const bool grew = waitMax(g_reportedXMax, kBoxMax + 100, 8000);
     std::printf("    tras CMD_TRANSFER_SERVER(x=[0..%d]) la zona reporta xMax = %d\n",
@@ -302,8 +297,7 @@ int main(int argc, char** argv)
     // ⚠️ LET THE PREVIOUS PHASE DRAIN FIRST. The entity is the SAME uuid, and it is arriving from
     // chunk 80 on X — outside the zone's 0..50 — so a handoff for it is still being retried every
     // HANDOFF_RETRY_MS. Counting straight away catches that retry and reads it as "an entity inside
-    // the box was handed off". Measured: it passed twice and then failed with exactly 1 stray
-    // reassign. Feed it at the new, inside position until the zone stops asking, then start counting.
+    // Feed it at the new, inside position until the zone stops asking, then start counting.
     feedAndCount(player, 10, 1500, 150);
 
     const int yBefore = feedAndCount(player, 10, 1600, 150);

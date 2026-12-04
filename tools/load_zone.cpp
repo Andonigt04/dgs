@@ -86,12 +86,9 @@ static void fakeHead(std::atomic<bool>& ready)
         uint8_t buf[8192];
         timeval tv{}; tv.tv_usec = 300000;
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        // ⚠️ DIAGNOSTIC MODE, and the reason it exists. The zone's tick measured 4.6 Hz at EVERY
-        // population, N=1 included, so the ceiling was not load — it was blocking. Its per-tick waits
-        // add up: 100 ms of `usleep` plus a 100 ms receive timeout on the HEAD socket plus 5 + 5 for
-        // the validator and social plus 10 for the last empty UDP read = ~220 ms, which is the 4.5 Hz
-        // measured. With LOAD_CHATTY_HEAD=1 the head sends something every 20 ms, so that 100 ms wait
-        // returns immediately and the difference in tick rate is the cost of the blocking, isolated.
+        // DIAGNOSTIC MODE: with LOAD_CHATTY_HEAD=1 the fake head sends something every 20 ms, so any wait
+        // on the head socket returns at once and the difference in tick rate isolates the cost of blocking
+        // waits. See docs/history/2026-09-04-tick-blocking-waits.md
         const bool chatty = std::getenv("LOAD_CHATTY_HEAD") != nullptr;
         std::thread chatter;
         if (chatty) chatter = std::thread([&s, fd]{
@@ -231,8 +228,7 @@ int main(int argc, char** argv)
             setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
             c.uuid = 5000 + (uint32_t)clients.size();
             // ⚠️ WHERE THE PLAYERS STAND DECIDES WHAT INTEREST MANAGEMENT CAN DO, so it is a knob and
-            // both cases get measured. Default 0 = everybody in one chunk, a scrum, which is the
-            // scenario the original capacity table used and the one interest management cannot help.
+            // Default 0 = everybody in one chunk, a scrum, the case interest management cannot help.
             // LOAD_SPREAD_CHUNKS=N puts them across N chunks, kilometres apart, which is what a world
             // normally looks like.
             const int spread = std::atoi(DGS::envOr("LOAD_SPREAD_CHUNKS", "0"));
@@ -292,15 +288,8 @@ int main(int argc, char** argv)
                     const int r = c.sock->receive(buf, sizeof(buf), from, port);
                     if (r <= 0) break;
                     c.recvCount++; c.recvBytes += (uint64_t)r;
-                    // ⚠️ `snap/s` USED TO ASSUME EVERY CLIENT GETS EVERY ENTITY — it divided the
-                    // datagram count by N twice. That was true when the zone told everybody about
-                    // everything; with interest management a spread-out player receives only what is
-                    // near them, so the old formula read 0.5 Hz and the harness printed "the zone is
-                    // behind" about a zone that was ticking perfectly. A harness that measures a world
-                    // the server no longer implements is worse than no harness.
-                    //
-                    // What is counted now is the client's OWN entity coming back, which is exactly one
-                    // datagram per tick per client whatever the interest radius is.
+                    // `snap/s` counts the client's OWN entity coming back: exactly one datagram per tick per client
+                    // whatever the interest radius (with interest management a client does not get every entity).
                     if (buf[0] == DGS::PKT_ENTITY_TRANSFER)
                     {
                         DGS::EntityTransfer self{};

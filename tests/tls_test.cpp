@@ -1,12 +1,10 @@
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 // tls_test — what anyone on the path can read, and who is allowed to be on it.
 //
-// Node authentication decided WHO may connect. It did nothing about the fact that **every packet on
-// every link travelled in clear**: player positions, verdicts, bans, the entity state one zone hands
-// to its neighbour. Anyone with a tap on the wire read all of it, and anyone able to inject into the
-// stream could change it.
+// Node authentication decides WHO may connect; TLS keeps what travels from being read or changed
+// on the path (positions, verdicts, bans, entity state).
 //
-// `TCPSocket` speaks TLS now when `DGS_TLS_CERT` / `DGS_TLS_KEY` / `DGS_TLS_CA` are set, and it is
+// `TCPSocket` speaks TLS when `DGS_TLS_CERT` / `DGS_TLS_KEY` / `DGS_TLS_CA` are set, and it is
 // MUTUAL: the listener demands a client certificate signed by that CA and the connector verifies the
 // server against the same one. Encryption without identity would only mean a private conversation
 // with a stranger.
@@ -390,20 +388,15 @@ int main(int argc, char** argv)
     }
 
     // ══ F. One TLS connection used from two threads at once ══════════════════════════════════════
-    // ⚠️ THIS WAS A DOCUMENTED HOLE BEFORE IT WAS A TEST. `Client` sends from the caller's thread and
-    // receives on `recvLoop`, over one `TCPSocket`. Without TLS the kernel serialises that; with TLS
-    // both threads drive the SAME `SSL`, which has one record layer and one error state, and the
-    // result is undefined behaviour rather than a lost message.
+    // `Client` sends from the caller's thread and receives on `recvLoop` over one `TCPSocket`; with TLS
+    // both threads drive the SAME `SSL`, which needs the locks in `network.cpp`.
     //
     // What is checked is a PROPERTY OF THE STREAM, not an absence of crashes: every frame is echoed
     // back whole and in one piece. A missing lock does not have to crash to be caught — it produces a
     // frame whose length, sequence number and filler no longer agree.
     //
-    // MEASURED, with the two locks in `network.cpp` commented out and nothing else changed:
-    //   6 runs out of 6 detected it — 3 exited with SIGSEGV before finishing the exchange, and the
-    //   other 3 came back red having received 37, 39 and 41 of the 200 frames.
-    // With the locks in place: 200 sent, 200 received, 0 damaged, over 20 consecutive runs. So the
-    // hole this closes was undefined behaviour in the literal sense, not a theoretical one.
+    // See docs/history/2026-09-07-tls-two-threads-one-ssl.md (counter-proof: without the locks 6/6
+    // runs detected it).
     {
         setCerts("node.crt", "node.key", "ca.crt");
         std::atomic<bool> sReady{false}, stop{false};

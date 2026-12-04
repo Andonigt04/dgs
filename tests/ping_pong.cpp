@@ -2,12 +2,7 @@
 // A REAL round trip against the head server: it starts the node, registers as a zone, sends it an
 // entity and checks that the SAME one comes back.
 //
-// ⚠️ This used to not be a test. It was a script: it needed a server already brought up by hand, and if
-// nothing arrived it did `return 0` anyway — the only failure path was being unable to connect. Which
-// is why in CI it lived as `timeout 5 ./ping_pong_test || true`, meaning its result was thrown away. A
-// test whose verdict is discarded covers nothing; it only creates the feeling of coverage.
-//
-// What changes:
+// What it does:
 //   · it starts `head_server_node` itself and kills it on the way out -> no dependence on the
 //     environment; it waits for the port by RETRYING, not with a guessed `sleep`;
 //   · `SO_RCVTIMEO` on the socket -> it cannot hang, so no external `timeout 5` is needed;

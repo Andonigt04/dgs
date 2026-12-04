@@ -71,9 +71,8 @@ namespace
     {
         if (!s || !s->now || !w) return 0;
 
-        // ⚠️ NO ×1000. The header used to document `chunkSize*` in "km", but the REAL game module
-        // (`default_rules.cpp`) uses it as METRES: `chunkX * chunkSizeX + pos`. A toy module that did
-        // not follow the SAME convention as the real one would make the test measure something else.
+        // NO ×1000: `chunkSize*` is METRES, as in the real module (`default_rules.cpp`):
+        // `chunkX * chunkSizeX + pos`. See docs/history/2026-09-03-chunk-size-units.md
         const double gx = (double)s->now->chunkX * w->chunkSizeX + s->now->pos[0];
         const double gy = (double)s->now->chunkY * w->chunkSizeY + s->now->pos[1];
         const double gz = (double)s->now->chunkZ * w->chunkSizeZ + s->now->pos[2];

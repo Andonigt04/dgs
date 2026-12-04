@@ -27,14 +27,9 @@
 
 int main()
 {
-    // ⚠️ A NODE MUST NOT DIE BECAUSE A PEER HUNG UP. Writing to a socket whose other end has closed
-    // raises SIGPIPE, and its default action is to KILL the process. No node installed this, and the
-    // whole suite stayed green anyway: every test calls `signal(SIGPIPE, SIG_IGN)` before `fork()`, and
-    // a child INHERITS an ignored disposition — so under CTest the nodes survived, and started from a
-    // shell, systemd, Docker or `dgs run` they died the first time a peer disconnected.
-    // Measured with the same binary and the same environment: parent ignoring SIGPIPE -> ran the full
-    // 6 s; ordinary parent -> exit 141 (128 + SIGPIPE) within seconds of the head closing.
-    // A closed peer is an ordinary event: `send` returns EPIPE and the reconnect paths handle it.
+    // A peer hanging up must not kill the node: SIGPIPE's default action is to terminate. With it
+    // ignored, `send` returns EPIPE and the reconnect paths handle it.
+    // See docs/history/2026-09-03-sigpipe-kills-nodes.md
     std::signal(SIGPIPE, SIG_IGN);
     DGS::Metrics::init("head");   // GET /metrics when METRICS_PORT is set (metrics.h)
     DGS::TCPSocket serverSocket;
@@ -45,12 +40,10 @@ int main()
 
     dispatcher.registerHandler(DGS::PKT_ZONE_LIST, [&](int fd, DGS::Packet& p)
     {
-        // ⚠️ `zones` holds MAX_ZONES (16) and `activeZones` is however many zones have registered —
-        // which, with node auth disabled (the default), is however many anyone cared to register. The
-        // loop used to run to `activeZones.size()`, so the 17th registration made every PKT_ZONE_LIST
-        // write past a stack `ZoneListResponse`. Zero-initialised too: it was sent with stack garbage
-        // in every byte the copy below does not touch. The list is truncated, not refused: a viewer
-        // seeing 16 zones of 20 is a display limit, a head that cannot answer is an outage.
+        // `zones` holds MAX_ZONES (16) but anyone may register more (node auth is off by default), so
+        // the copy is capped and the response zero-initialised. Truncated, not refused: a short list
+        // is a display limit, a head that cannot answer is an outage.
+        // See docs/history/2026-11-28-zone-list-overflow.md
         DGS::ZoneListResponse r{};
         const size_t n = std::min<size_t>(orchestrator.activeZones.size(), DGS::MAX_ZONES);
 
@@ -72,9 +65,6 @@ int main()
         DGS::Packet resp;
         resp.pack(r);
 
-        // (A `std::cout << resp.getRawData()` used to be here: a `uint8_t*` is printed as a C string,
-        // so it dumped binary to the log and READ PAST THE BUFFER looking for a NUL that a packet
-        // does not have.)
         serverSocket.send(fd, resp.getRawData(), resp.getSize());
     });
     
@@ -83,15 +73,12 @@ int main()
         auto q = p.unpackZoneQuery();
         DGS::ZoneResponse r = orchestrator.findZoneResponse(q.chunkX, q.chunkY, q.chunkZ);
 
-        // ⚠️ A MISS USED TO BE COMPLETELY SILENT. `findZoneResponse` returns a zeroed ZoneResponse
-        // when no zone covers the chunk, and this handler shipped it without a word — so a player
-        // standing in unserved space produced no log line, no counter, nothing. The client got
-        // addr="" port=0 and, for a long time, stored it and sent its position nowhere.
-        // The client now refuses an empty response; this is the other half, the server saying why.
+        // A miss (no zone covers the chunk) is logged; the client refuses an empty response.
+        // See docs/history/2026-09-07-zone-query-silent-miss.md
         if (r.port == 0 || r.addr[0] == '\0')
         {
-            // ⚠️ "LA ZONA VIENE A DONDE ESTA EL JUGADOR": un miss ya no es un "vete a otro sitio".
-            // El head estira la caja de una zona hasta cubrir el chunk, se lo dice con
+            // The zone comes to where the player is: the head stretches a zone's box to cover the
+            // chunk, tells it with
             // `PKT_RELOCATE_ZONE` y contesta LA RUTA YA — `relocateZoneTo` actualiza la copia local
             // con la misma aritmetica (min/max) que aplicara la zona, asi que la respuesta no miente.
             const int relocated = orchestrator.relocateZoneTo(q.chunkX, q.chunkY, q.chunkZ);
@@ -180,27 +167,9 @@ int main()
         logger.log(entry);
     });
 
-    // ⚠️ THE CHAT HANDLER THAT USED TO BE HERE COST THE ORCHESTRATOR ITS DAY JOB. It fanned every
-    // message out to EVERY connection this node holds — other players, and also every zone, validator
-    // and social node, which received a packet they do not handle and dropped it — with no channel, no
-    // rate limit, no ban check and no ordering. All of it on the single thread that also routes
-    // authority handoffs and answers "which zone covers my chunk?".
-    //
-    // And it did not need to saturate anything to hurt. Measured on loopback, a zone query — what a
-    // player does at every chunk border — against chat load on the same head:
-    //
-    //     chatters   msg/s    head CPU   query p50
-    //            0       0         ~0%     0.07 ms
-    //           48     963        3.3%     0.06 ms   (p95 already 5.1 ms)
-    //           96    1618       11.4%    43.60 ms
-    //
-    // A 600x degradation with the head at ELEVEN PER CENT of one core: it was never CPU, it was
-    // head-of-line blocking. The answer a player is waiting for arrives behind everyone else's
-    // conversation in the same TCP stream — the probe had to read 74 chat packets per query to find
-    // its own reply.
-    //
-    // Chat belongs to `social_node`, which already had the channels, the per-uuid rate limit, the ban
-    // list and the subscriber fan-out, and which nothing was using. The client talks to it directly.
+    // No chat here: it belongs to `social_node` (channels, rate limit, bans, fan-out). On this thread
+    // it would head-of-line block the zone queries and handoffs the head exists to answer.
+    // See docs/history/2026-09-07-chat-moved-off-head.md
 
     dispatcher.registerHandler(DGS::PKT_VALIDATOR_STATUS, [&](int fd, DGS::Packet& p)
     {
@@ -244,10 +213,9 @@ int main()
                   << " chunk=(" << ra.chunkX << "," << ra.chunkY << "," << ra.chunkZ << ")"
                   << " targetFD=" << targetFD << std::endl;
 
-        // ⚠️ ANSWER THE ZONE THAT GAVE IT UP. Without this the handoff was fire-and-forget: the ceding
-        // zone erased the entity the moment it wrote the packet, so a chunk this head cannot route
-        // (`targetFD == -1`, dropped right here in silence) or a forward that fails made the entity
-        // cease to exist anywhere at all. The ack is what lets the zone hold on until it is safe.
+        // Answer the zone that gave it up: it keeps the entity until this ack says it is safe, so an
+        // unroutable chunk or a failed forward does not make the entity vanish.
+        // See docs/history/2026-09-04-handoff-ack.md
         bool routed = false;
         if (targetFD != -1 && targetFD != fd)
             routed = serverSocket.send(targetFD, p.getRawData(), p.getSize());
@@ -339,7 +307,7 @@ int main()
             std::cout << "[HeadServer] No valid destination found for the entity" << std::endl;
     });
 
-    // ⚠️ THIS PORT SERVES BOTH NODES AND CLIENTS, so it cannot be closed wholesale: a player's client
+    // THIS PORT SERVES BOTH NODES AND CLIENTS, so it cannot be closed wholesale: a player's client
     // asks it which zone covers a chunk and has no business holding the cluster secret. What is gated
     // is the PRIVILEGED half — registering as a zone, moving authority, draining, region blobs — which
     // is what an unauthenticated stranger could do here: send one `PKT_METRICS` and have the head
@@ -371,13 +339,9 @@ int main()
 
     epoll_event events[64];
 
-    // ⚠️ THE LOOP NEVER BLOCKS ON ONE PEER. It used to call `receive`, which reads a WHOLE frame and
-    // waits until it has it — so a connection that sent a length prefix and half a payload, and then
-    // simply held the socket open, froze the head for every other node and player, indefinitely.
-    // Found by `tools/fuzz/boofuzz_nodes.py` (case 703: `00 00 00 02 07`), confirmed by hand: zone
-    // queries went unanswered for as long as the 5-byte peer stayed connected, with no credentials
-    // needed. Now each connection has its own `PacketFramer`: the loop reads what is THERE
-    // (`receiveSome`, non-blocking), keeps the partial frame, and dispatches only complete ones.
+    // The loop never blocks on one peer: each connection has its own `PacketFramer`, the loop reads
+    // what is there (`receiveSome`, non-blocking), keeps the partial frame and dispatches only
+    // complete ones. See docs/history/2026-11-28-slowloris-half-frame.md
     std::map<int, DGS::PacketFramer> framers;
     std::vector<int> again;   // TLS fds whose OpenSSL buffer still holds data epoll cannot see
 

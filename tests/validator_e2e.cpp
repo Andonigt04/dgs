@@ -43,14 +43,9 @@ static void check(bool ok, const char* msg)
     else    { ++g_fail; std::printf("  [FAIL] %s\n", msg); }
 }
 
-// ⚠️ PORTS BELOW 32768, AND THAT IS NOT ARBITRARY. Every e2e test in this suite used to listen on
-// 47xxx, which sits inside Linux's default ephemeral range (`ip_local_port_range` = 32768..60999). A
-// client socket in ANY test can be handed one of those as its SOURCE port, and then another test's
-// `listen()` fails with EADDRINUSE — `SO_REUSEADDR` does not help against that. Observed exactly
-// once in a full run: `net_degraded` could not bind 47502 because `reconnect_e2e` was holding it as
-// the source port of a connection to 47453. Ports in 21xxx are outside that range, so the kernel
-// never hands them out on its own. (`ping_pong` and `head_routing_e2e` still use 24424 because the
-// head server hardcodes it — that one remains exposed.)
+// PORTS BELOW 32768: Linux's ephemeral range (32768..60999) can hand any test's client socket one of
+// those as its SOURCE port, and another test's `listen()` then fails. (`ping_pong` and
+// `head_routing_e2e` still use the head's fixed port.) See docs/history/2026-09-03-test-ports-ephemeral-range.md
 static const int kHeadPort  = 21421;
 static const int kPersPort  = 21422;
 static const int kValTcp    = 21423;

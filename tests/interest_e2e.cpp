@@ -1,14 +1,8 @@
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 // interest_e2e — a player is told about what is NEAR them.
 //
-// Every client used to be sent every entity, so a zone's egress grew as N x N. Measured with
-// `tools/load_zone`: at 64 players that was 175 MB/s out of one zone and 21 Mbit/s down PER CLIENT
-// before `dataSize` was honoured, and after it the wall moved from bytes to sheer datagram count —
-// about 7 us of `sendto` each, 16384 of them per tick at 128 players, which put the tick 14 % over its
-// budget. Both walls are the same mistake: telling everybody about everything.
-//
-// With a 500 m radius and players spread over a world, the same ramp reaches **256 players at nominal
-// tick with 13 ms of loop**, where it used to break at 128.
+// Telling everybody about everything makes a zone's egress N x N; a player is told about what is
+// within the interest radius. See docs/history/2026-09-04-interest-management.md
 //
 // SIX CASES, because any one of them alone is satisfied by something broken:
 //   A. far apart, radius set   → A must NOT be told about B.
@@ -21,7 +15,7 @@
 //
 //   E. the same with the UDP plane ENCRYPTED (`DGS_UDP_KEY`): a player and a viewer holding the key
 //      still receive the world. The zone seals each frame ONCE and sends the same bytes to everybody,
-//      which is what keeps the fan-out affordable — sealing per recipient cost +37 % of loop time.
+//      which is what keeps the fan-out affordable.
 //   F. and a listener WITHOUT the key gets nothing usable, so (E) is not just "it still works".
 //
 // And in every case A must be told about ITSELF: a player who stopped being told where they are is

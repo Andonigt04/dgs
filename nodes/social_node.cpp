@@ -71,14 +71,10 @@ static void broadcast(int fd, DGS::TCPSocket& s, const std::set<int>& subscriber
 
 /// Who is on the other end of each player connection, learned from what they say.
 ///
-/// ⚠️ AUTOMATIC, WITH WHAT THE PROTOCOL ALREADY CARRIES, and the limit that comes with it is written
-/// down rather than designed around: a chat message carries its sender's uuid, so a connection that
-/// has SPOKEN is identified. One that has only listened is not, and it therefore does not receive
-/// guild chat until it says something. The alternative is an identify packet the client sends on
-/// connecting; that is the right answer and it is not this one.
-///
-/// Erring towards silence is deliberate: an unknown connection receiving a guild's conversation would
-/// be a leak, and a known one missing it is an inconvenience.
+/// A chat message carries its sender's uuid, so a connection that has SPOKEN is identified. One that
+/// has only listened is not, and does not receive guild chat until it says something — erring towards
+/// silence on purpose (a leak is worse than a missed message). An identify packet on connect would be
+/// the complete answer. See docs/history/2026-09-07-guild-chat-leak.md
 static std::map<int, uint32_t> g_fdUuid;
 
 /// Do these two share a guild? Scanned rather than indexed: a guild list is small and this runs once
@@ -102,8 +98,7 @@ static void broadcastToPlayers(int fd, DGS::TCPSocket& s, const std::set<int>& s
 }
 
 /// Chat that only some players may hear. `GUILD` is the one channel here whose audience is not
-/// everybody — and sending it to everybody, which is what happened until now, is not a bandwidth
-/// question but a privacy one: a guild's conversation was being handed to every player online.
+/// everybody: sending it to everybody is a privacy leak, not a bandwidth question.
 static void broadcastToGuild(int fd, DGS::TCPSocket& s, const std::set<int>& subscribers,
                              const DGS::AuthGate& gate, const SocialState& st, uint32_t from,
                              const uint8_t* raw, size_t n)
@@ -118,10 +113,8 @@ static void broadcastToGuild(int fd, DGS::TCPSocket& s, const std::set<int>& sub
     }
 }
 
-// ⚠️ A SUBSCRIBER THAT CONNECTS LATE USED TO LEARN NOTHING. Bans and guild changes were broadcast at
-// the moment they happened and never again, so a zone that started afterwards — or reconnected, or was
-// scaled up — served a banned account happily, and restoring this node's state from the database would
-// have changed nothing in the world for the same reason. State has to be replayed to whoever arrives.
+// State is replayed to whoever subscribes, so a zone that starts, reconnects or scales up late still
+// learns the bans. See docs/history/2026-09-04-social-state-replay.md
 //
 // Only the DURABLE plane is replayed (bans, permissions, guild membership, friendships). Chat is not
 // state and parties are session-scoped. It goes to that one subscriber, not to everybody.
@@ -266,14 +259,9 @@ static void handleAccount(DGS::TCPSocket& s, const std::set<int>& subscribers,
 
 int main()
 {
-    // ⚠️ A NODE MUST NOT DIE BECAUSE A PEER HUNG UP. Writing to a socket whose other end has closed
-    // raises SIGPIPE, and its default action is to KILL the process. No node installed this, and the
-    // whole suite stayed green anyway: every test calls `signal(SIGPIPE, SIG_IGN)` before `fork()`, and
-    // a child INHERITS an ignored disposition — so under CTest the nodes survived, and started from a
-    // shell, systemd, Docker or `dgs run` they died the first time a peer disconnected.
-    // Measured with the same binary and the same environment: parent ignoring SIGPIPE -> ran the full
-    // 6 s; ordinary parent -> exit 141 (128 + SIGPIPE) within seconds of the head closing.
-    // A closed peer is an ordinary event: `send` returns EPIPE and the reconnect paths handle it.
+    // A peer hanging up must not kill the node: SIGPIPE's default action is to terminate. With it
+    // ignored, `send` returns EPIPE and the reconnect paths handle it.
+    // See docs/history/2026-09-03-sigpipe-kills-nodes.md
     std::signal(SIGPIPE, SIG_IGN);
     DGS::Metrics::init("social");   // GET /metrics when METRICS_PORT is set (metrics.h)
     DGS::TCPSocket socialSocket;
@@ -285,19 +273,12 @@ int main()
     }
     std::cout << "[Social] Listening on TCP:24430 (social/account plane + chat)" << std::endl;
 
-    // Write-through to persistence, and — the half that did not exist — the RESTORE.
+    // Write-through to persistence, and the RESTORE on start-up: `SocialState` is a plain local
+    // variable, so without it a restart would forget every ban, guild and friendship.
+    // See docs/history/2026-09-04-social-restart-unbanned-all.md
     //
-    // ⚠️ `SocialState` IS A PLAIN LOCAL VARIABLE. Every guild, ban, friendship and permission lived
-    // only in this process, and the write-through it performed was being discarded by a persistence
-    // node that understood nothing but entities. So restarting this node **unbanned every account**:
-    // a moderator's decision undone by an operator restarting a service. Both halves are fixed now —
-    // that node stores the social plane, and this one asks for it back on start-up.
-    //
-    // The connect happens on a WORKER, and with a deadline. It used to be a blocking `connect` with no
-    // timeout on the path to the epoll loop: `connect` bounds the TCP handshake and not the name
-    // resolution before it, and an unresolvable `PERSISTENCE_HOST` cost 11.2 seconds on this machine —
-    // a social node that listens but accepts nobody. The zone node has this same note twice, for the
-    // same reason.
+    // The connect happens on a WORKER, with a deadline, so a slow or unresolvable PERSISTENCE_HOST
+    // never keeps the epoll loop from accepting. See docs/history/2026-09-04-blocking-connect-dns.md
     DGS::TCPSocket persistence;
     const char* persHost = DGS::envOr("PERSISTENCE_HOST", "persistence");
     int         persPort = std::atoi(DGS::envOr("PERSISTENCE_PORT", "24429"));
@@ -380,9 +361,8 @@ int main()
     std::vector<int> again;                      // TLS fds with decrypted bytes epoll cannot see
     while (true)
     {
-        // ⚠️ A BOUNDED WAIT, not the infinite one this had. The restored state arrives on a worker and
-        // has to be merged here, on the thread that owns `st` — with `-1` the node would sit blocked
-        // until somebody happened to connect, so a node nobody talks to would never restore at all.
+        // A BOUNDED WAIT: the restored state arrives on a worker and is merged here, on the thread that
+        // owns `st`. With `-1` a node nobody talks to would never restore.
         int n = epoll_wait(epollFD, events, 64, again.empty() ? 200 : 0);
         for (int rfd : again) { if (n < 64) { events[n].data.fd = rfd; events[n].events = EPOLLIN; ++n; } }
         again.clear();
@@ -390,11 +370,9 @@ int main()
         // The restored social plane, applied exactly once, through the SAME handlers that apply a live
         // delta. Replaying it any other way would be a second implementation of the rules, free to
         // disagree with the first.
-        // ⚠️ DO NOT SERVE STATE YOU HAVE NOT LOADED. Accepting a subscriber before the restore has
-        // landed means replaying an EMPTY state to it — telling a zone "nobody is banned" — and it
-        // also means applying live deltas with a persistence socket that is not connected yet, so
-        // those writes are lost. Both were measured: the ban made it neither into the database nor
-        // into the subscriber. Connections wait in the listen backlog, which is what a backlog is for.
+        // DO NOT SERVE STATE YOU HAVE NOT LOADED: a subscriber accepted before the restore would be
+        // told "nobody is banned", and live deltas would be applied with persistence not yet connected
+        // (lost writes). Connections wait in the listen backlog, which is what a backlog is for.
         //
         // Bounded, though: a database that never answers must not keep the social plane offline for
         // ever. Past the deadline the node starts serving and says plainly that its state may be
@@ -489,8 +467,8 @@ int main()
             }
             else if (subscribers.count(fd))
             {
-                // Non-blocking, framed per connection: see include/dgs/event_loop.h (a peer holding
-                // half a frame used to freeze this whole loop).
+                // Non-blocking, framed per connection (include/dgs/event_loop.h): a peer holding half a
+                // frame cannot freeze this loop. See docs/history/2026-11-28-slowloris-half-frame.md
                 if (!DGS::drainFrames(socialSocket, fd, framers[fd], again, "Social", [&](DGS::Packet& p) {
 
                     // PLAYER PORT: a ticket, then chat — and no `gate` (a cluster secret grants nothing here).
@@ -506,9 +484,9 @@ int main()
                             return;
                         }
                         if (p.getType() != DGS::PKT_CHAT) { players.forbidden(fd, (int)p.getType()); return; }
-                        // ⚠️ A ChatMessage carries the uuid the client WROTE: anybody could chat as anybody.
-                        // With tickets (a cluster secret to verify them) the message must come from the
-                        // uuid this connection proved; without a secret the node cannot tell, and says so.
+                        // A ChatMessage carries the uuid the client WROTE. With tickets (a cluster secret to
+                        // verify them) it must match the uuid this connection proved; without a secret the
+                        // node cannot tell, and says so. See docs/history/2026-11-29-chat-impersonation.md
                         uint8_t tk[32];
                         if (DGS::ticketKey(tk))
                         {
@@ -524,7 +502,7 @@ int main()
                     }
                     if (!players.isPlayer(fd) && gate.consume(fd, p)) return;
 
-                    // ⚠️ THIS PORT SERVES BOTH NODES AND PLAYERS NOW, so it cannot be gated wholesale —
+                    // THIS PORT SERVES BOTH NODES AND PLAYERS, so it cannot be gated wholesale —
                     // the same split the head already makes for the same reason. A player's client sends
                     // chat here and has no business holding the cluster secret; what stays privileged is
                     // everything that CHANGES the world's social state: banning somebody, editing a guild.
@@ -536,9 +514,8 @@ int main()
                     const bool privileged = t == DGS::PKT_SOCIAL_DELTA || t == DGS::PKT_ACCOUNT;
                     if (privileged && !gate.allows(fd)) { gate.refuse(fd, (int)t); return; }
 
-                    // ⚠️ The handlers decode with the throwing `unpack*`, and nothing caught it: one truncated
-                    // PKT_CHAT — the packet any PLAYER may send, authenticated or not — terminated the social
-                    // node (found by `tests/malformed_e2e.cpp`). A bad packet costs that packet.
+                    // The handlers decode with the throwing `unpack*`: a bad packet costs that packet, not
+                    // the node. See docs/history/2026-11-28-malformed-packet-terminate.md
                     try {
                         switch (t)
                         {

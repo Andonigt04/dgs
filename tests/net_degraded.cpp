@@ -17,10 +17,8 @@
 // — which is exactly the signature of a teleport. The hypothesis is that loss is harmless and
 // reordering is not. It gets measured, not assumed.
 //
-// ⚠️ THE OBSERVABLE, AND A FAILED ATTEMPT WORTH WRITING DOWN. The first thing I tried was counting
-// what reaches persistence, as in every other test. **It does not work: the UDP path does NOT forward
-// to persistence** — it only updates its internal state; TCP is what persists. It reported 0 arrivals
-// even on a clean network, and that looked like a finding when it was an observable that did not exist.
+// THE OBSERVABLE: the UDP path does NOT forward to persistence (only TCP persists), so counting what
+// reaches persistence measures nothing here.
 //
 // The only thing the UDP path says to the outside world is its LOG: `[Validator] VIOLATION detected
 // (UDP)`. Its output is redirected to a file and those lines are counted. This works because the node
@@ -385,9 +383,8 @@ int main(int argc, char** argv)
         // instrument's, not the node's.
         std::this_thread::sleep_for(std::chrono::milliseconds(800 + c.d.delayMs * 40));
 
-        // ⚠️ THE TALLY CLOSES BEFORE THE CONTROL. The control teleport raises — on purpose — a
-        // violation; measured afterwards, that violation would be counted as a false positive and every
-        // case would come out with a phantom +1. It happened: the CLEAN network reported 1.
+        // THE TALLY CLOSES BEFORE THE CONTROL: the control teleport raises a violation on purpose, and
+        // counted afterwards it would show up as a phantom false positive.
         const int falseMeasured = udpViolations() - before;
 
         // ⚠️ POSITIVE CONTROL, and this is what was missing. "0 false violations" has TWO opposite
@@ -458,11 +455,9 @@ int main(int argc, char** argv)
     std::printf("    false violations · shallow reordering %d · DEEP reordering %d (out of 60)\n",
                 falseReorder, falseDeep);
 
-    // ⚠️ WHETHER THESE ZEROS MEAN ANYTHING depends on each case's POSITIVE CONTROL, not on this block:
-    // in every one a deliberate teleport is slipped through the SAME path and has to come out flagged.
-    // Without it a zero would be indistinguishable from "nothing comes through here" — which is exactly
-    // the mistake made the first time this was measured (the proxy truncated the datagrams so
-    // absolutely nothing arrived, and the figures were published as if the system held up).
+    // WHETHER THESE ZEROS MEAN ANYTHING depends on each case's POSITIVE CONTROL, not on this block:
+    // without it a zero is indistinguishable from "nothing comes through here" (e.g. a proxy truncating
+    // every datagram). See docs/history/2026-09-04-validator-exact-size-drop.md
     check(falseReorder == 0 && falseDeep == 0,
           "with the minimum-dt discard, reordering no longer produces false violations");
     check(g_casesWithNoTraffic == 0,

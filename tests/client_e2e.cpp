@@ -69,18 +69,14 @@ static std::atomic<int>  g_socialFd{-1};
 static std::atomic<int>  g_answerPort{kZoneAPort};   // which zone the head points the client at
 static std::atomic<int>  g_headFd{-1};         // so the test can push packets down to the client
 
-// ⚠️ The socket that ACCEPTED a connection is the only one that can write to it. A spare
-// `TCPSocket` used to send "over an arbitrary fd", which over plain TCP is just `send(2)` — but under
-// TLS the session lives in the accepting socket's per-descriptor table, so the spare wrote PLAIN bytes
-// into an encrypted stream and the client decrypted garbage (the two (8) checks went red with TLS on).
-// The fakes publish their listening socket here instead.
+// The socket that ACCEPTED a connection is the only one that can write to it: under TLS the session
+// lives in that socket's per-descriptor table, and a spare `TCPSocket` would write PLAIN bytes into
+// an encrypted stream. The fakes publish their listening socket here instead.
 static std::atomic<DGS::TCPSocket*> g_headSock{nullptr};
 static std::atomic<DGS::TCPSocket*> g_socialSock{nullptr};
 
 /// A stand-in for `social_node`: accepts one connection, counts the chat it is sent, and can push one
-/// back. Chat used to go to the head, which fanned it out to EVERY connection it held — measured at 96
-/// chatters taking a zone query from 0.07 ms to 43.6 ms with the head at 11% of one core. That is what
-/// this port exists to keep off the orchestrator.
+/// back. See docs/history/2026-09-07-chat-moved-off-head.md
 static void fakeSocial(std::atomic<bool>& ready)
 {
     DGS::TCPSocket s;
@@ -283,16 +279,10 @@ int main()
               "and NONE of them re-queries the head (the zone is cached per chunk)");
 
         // ── (4) Crossing a border: ANNOUNCE, then re-query, and the traffic MOVES ────────────
-        // ⚠️ THE ORDER CHANGED, AND THIS TEST USED TO PIN THE WRONG ONE. It asserted that the client
-        // re-queries the head the instant its chunk changes — which it did, and which is exactly why
-        // the authority handoff was unreachable code: the zone that OWNED the player never heard they
-        // had left, because the very next datagram went to somebody else. Only the owner can start a
-        // handoff (`checkAndTransfer`), so the entity was not ceded, it was quietly GC'd, and no
-        // server-side state moved with it. See `client_handoff_e2e`, which measures that end to end.
-        //
-        // So the client now ANNOUNCES first: it keeps reporting to the zone it is leaving, carrying the
-        // NEW chunk, for `ZONE_ANNOUNCE_MS`, and only then asks the head. Both halves are pinned below,
-        // because "it announces" without "it eventually moves" would be a client stuck in the past.
+        // The client ANNOUNCES first: it keeps reporting to the zone it is leaving, carrying the NEW chunk,
+        // for `ZONE_ANNOUNCE_MS`, and only then asks the head (only the owner can start a handoff). Both
+        // halves are pinned: "it announces" without "it eventually moves" would be a client stuck in the past.
+        // See docs/history/2026-09-07-client-border-crossing.md
         g_answerPort = kZoneBPort;
         const int aBeforeCross = g_zoneA.count.load();
         c.sendState(7001, 5, 0, 0, pos, idRot);
@@ -355,13 +345,8 @@ int main()
               "el payload opaco viaja con el estado, y con su tamano (dataSize, no 4 KB)");
 
         // ── (7) Chat goes to the SOCIAL node — not the head, not the zone ────────────────────
-        // ⚠️ THIS TEST USED TO PIN THE OPPOSITE, and it was green the whole time chat was costing the
-        // orchestrator its day job. The head's handler fanned every message out to every connection it
-        // held — players, and also every zone and validator, which dropped them — with no channel, no
-        // rate limit and no ban check, on the single thread that also routes authority handoffs.
-        // Measured on loopback: 96 chatters took a zone query from 0.07 ms to 43.6 ms while the head
-        // sat at 11% of one core. It was never CPU; it was head-of-line blocking, the answer arriving
-        // behind everyone else's conversation on the same stream.
+        // Chat on the head would head-of-line block zone queries.
+        // See docs/history/2026-09-07-chat-moved-off-head.md
         const int b5 = g_zoneB.count.load();
         c.sendChat(7001, "andoni", "hola");
         check(waitFor(g_chatsAtSocial, 1, 2000), "chat is sent to the SOCIAL node");

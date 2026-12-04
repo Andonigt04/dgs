@@ -60,12 +60,9 @@ namespace DGS
         const uint32_t    sp = jsonNumber(body, "socialPort");
         if (!sh.empty() && sp != 0) { m_socialHost = sh; m_socialPort = (int)sp; }
 
-        // ⚠️ THE WORLD CLOCK, and until this existed every client had its own. `m_simulationTime` in
-        // the engine starts at 0 and accumulates the local frame `dt`, and EVERYTHING the world does
-        // with time is an analytic function of it — orbits (`orbitPositionAt(orbit, t)`), therefore
-        // the planet's rotation, therefore day and night, and also the weather fronts and the tide.
-        // So two players who started the game five minutes apart were in two different worlds: one at
-        // noon and one at midnight, watching different storms.
+        // THE WORLD CLOCK, shared: orbits (so day and night), weather fronts and tides are analytic
+        // functions of the engine's time, so every client must advance the same number.
+        // See docs/history/2026-09-07-world-clock-per-client.md
         //
         // It does not need replicating tick by tick, precisely BECAUSE it is analytic: one anchor is
         // enough. The login hands out the epoch, the rate, and its own clock reading; from there each
@@ -97,11 +94,9 @@ namespace DGS
         const uint32_t    session = jsonNumber(body, "session");
         const std::string key     = jsonString(body, "udpKey");
 
-        // ⚠️ QUIEN ERES, y hasta ahora nadie lo preguntaba. El juego usaba una constante
-        // (`PLAYER_UUID = 1`) para identificarse, asi que DOS clientes eran la misma entidad: se
-        // pisaban la posicion en la zona, compartian el limite de ritmo del chat, y —lo peor— cada uno
-        // descartaba al otro como si fuera su propio eco, porque el filtro de "ese soy yo" compara
-        // contra ese mismo numero. Dos jugadores conectados no podian verse por construccion.
+        // WHO YOU ARE: the uuid comes from the login, never a constant (two clients with the same uuid
+        // overwrite each other and discard each other as their own echo).
+        // See docs/history/2026-09-07-constant-player-uuid.md
         //
         // Con el login de verdad (login_node) este numero ES la identidad de la CUENTA: estable entre
         // sesiones, y lo que la zona exige a cada datagrama (solo hablas por ti mismo). El ticket es lo
@@ -162,10 +157,8 @@ namespace DGS
         }
         std::cout << "[Client] Login OK" << std::endl;
 
-        // ⚠️ THE ANSWER USED TO BE THROWN AWAY. This checked the status code and nothing else, so the
-        // one place a player can be handed a key — the only authenticated exchange in their whole
-        // session — carried nothing. That is why per-session UDP keys were "the mechanism works, the
-        // plumbing does not exist": the plumbing is these ten lines.
+        // The login's answer carries the player's keys (session, UDP key, group key): the only
+        // authenticated exchange in their session. See docs/history/2026-09-07-login-keys-discarded.md
         //
         // A missing or malformed field is not an error: the client falls back to the group key from the
         // environment, which is what it did before and still works. It is a login handing out keys, not
@@ -184,19 +177,10 @@ namespace DGS
         struct timeval tv { 3, 0 };
         setsockopt(m_tcp.getSocketFD(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-        // ⚠️ THE PROBE IS NOT A REQUIREMENT, and treating it as one broke every cluster whose world
-        // does not happen to cover the origin. This asked the head about chunk (0,0,0) — where the
-        // player is NOT, because they have not sent a transform yet — and refused to connect when
-        // nobody owned it. Measured against a demo cluster aimed at the game's real spawn chunk
-        // (146089): login OK, world clock OK, "DGS connect -> FAILED", and a player standing in a
-        // world that was perfectly willing to serve them.
-        //
-        // It became fatal when `applyZone` started refusing empty responses, which was the right fix
-        // for a different problem (the client used to store addr="" port=0 and send its position
-        // nowhere). The two are separable: a transport failure — no answer at all — is fatal here,
-        // and "the head answered: nobody covers chunk 0" is simply not this function's business.
-        // `hasZone()` is what a caller asks, and `sendTransform` re-queries the moment the player's
-        // real chunk is known.
+        // THE PROBE IS NOT A REQUIREMENT: chunk (0,0,0) is not where the player is. A transport failure (no
+        // answer at all) is fatal here; "nobody covers chunk 0" is not this function's business — callers
+        // ask `hasZone()`, and `sendTransform` re-queries once the real chunk is known.
+        // See docs/history/2026-09-07-origin-probe-fatal.md
         if (!queryZone(0, 0, 0, 0) && !m_headAnswered)
         {
             std::cerr << "[Client] the head did not answer the first zone query" << std::endl;
@@ -277,16 +261,9 @@ namespace DGS
 
     /// @return whether the head actually named a zone.
     ///
-    /// ⚠️ AN EMPTY ANSWER USED TO BE ACCEPTED AS AN ANSWER. When no zone covers a chunk the head
-    /// replies with an all-zero `ZoneResponse`, and this stored it: address "", port 0. From that
-    /// moment the client sent its position to nowhere, in complete silence, and the only trace was one
-    /// line reading `[Client] ZoneNode: :0` in the middle of a start-up log.
-    ///
-    /// It is not a hypothetical: it is what a real game client does the first time it spawns somewhere
-    /// the cluster does not cover — a player on the surface of a planet 146 000 chunks from the origin,
-    /// against a demo cluster covering chunks 0 to 7. Keeping the previous zone is the better failure:
-    /// the player goes on talking to whoever owned them, which is wrong but visible, instead of
-    /// vanishing.
+    /// An all-zero `ZoneResponse` (no zone covers the chunk) is refused and the previous zone is kept:
+    /// talking to the old owner is wrong but visible, storing ":0" would silently send to nowhere.
+    /// See docs/history/2026-09-07-zone-query-silent-miss.md
     bool Client::applyZone(const ZoneResponse& zone)
     {
         // The head spoke, whatever it said. `connect` needs to tell "no answer" (a dead head) from
@@ -301,9 +278,6 @@ namespace DGS
             return false;
         }
 
-        // ⚠️ The `strncpy(&m_zoneAddr[0], zone.addr, 16)` that used to be here wrote 16 bytes into a
-        // `std::string` whose buffer held 9 ("127.0.0.1") — straight past its capacity, undefined
-        // behaviour, and pointless: the very next line assigned the value properly anyway.
         m_zoneAddr = zone.addr;
         m_zonePort = zone.port;
         std::cout << "[Client] ZoneNode: " << m_zoneAddr << ":" << m_zonePort << std::endl;
@@ -322,7 +296,7 @@ namespace DGS
         qp.pack(query);
 
         // With the receive thread running, IT owns the descriptor: ask, then wait for it to hand the
-        // answer over. Reading here as well is what used to lose the response (see client.h).
+        // answer over. Reading here as well would race it for the response (see client.h).
         if (m_running.load())
         {
             std::unique_lock<std::mutex> lk(m_mtx);
@@ -363,10 +337,8 @@ namespace DGS
 
     void Client::sendEntityUDP(const EntityTransfer& e)
     {
-        // ⚠️ THIS USED TO memcpy THE WHOLE STRUCT: 4160 bytes per update, at 20 Hz, 83 KB/s of UPLOAD
-        // per player — of which 4096 bytes were the `data[]` blob, empty for a player who is only
-        // moving. `Packet::pack` honours `dataSize` and tags the datagram with its type, which is also
-        // what lets the zone recognise it without comparing sizes.
+        // `Packet::pack` honours `dataSize` (a moving player sends no blob) and tags the datagram with its
+        // type. See docs/history/2026-09-04-broadcast-full-struct.md
         Packet p;
         p.pack(e);
         if (m_udp.send(m_zoneAddr, m_zonePort, p.getRawData(), p.getSize())) m_txBytes += p.getSize();
@@ -392,25 +364,10 @@ namespace DGS
                           const float pos[3], const float rot[4],
                           const uint8_t* data, uint16_t size)
     {
-        // ⚠️ THIS USED TO MAKE THE AUTHORITY HANDOFF UNREACHABLE, and the handoff is the whole point of
-        // running more than one zone. It re-queried the head the instant the chunk changed and then
-        // sent to the NEW zone — so the zone that OWNED the player never heard that it had left.
-        //
-        // And the owner is the only one who can start a handoff: `zone_node`'s `checkAndTransfer`
-        // walks the entities it owns and cedes the ones whose chunk has left its bounds. With nobody
-        // telling it, the player simply stopped reporting and the lease GC dropped them a few seconds
-        // later — no REASSIGN, no ghost promotion, no lease released, and above all NO SERVER-SIDE
-        // STATE TRANSFERRED: the new zone rebuilt the entity from the client's own datagram, which
-        // makes the client the source of truth for its own stats at every border it crosses.
-        //
-        // Measured with the real client, a real head and two real zone_nodes, walking uuid 4242 from
-        // chunk 0 (zone A) into chunk 1 (zone B): "out of bounds. Transferring" x0, "handoff ACKED" x0,
-        // "promoted to real" x0. The path was live, tested by `handoff_e2e`, and reached by nothing —
-        // because that test announces the crossing to the old zone, which is what the client did not do.
-        //
-        // So: announce first. Keep reporting the NEW chunk to the CURRENT owner for a moment, let it
-        // notice and hand us over, and only then ask the head where to send next. Authority moves when
-        // the servers agree it has, not when the client decides.
+        // ANNOUNCE FIRST: keep reporting the NEW chunk to the CURRENT owner for a moment, let it notice
+        // (`checkAndTransfer`) and hand us over with our server-side state, and only then ask the head where
+        // to send next. Authority moves when the servers agree it has, not when the client decides.
+        // See docs/history/2026-09-07-client-border-crossing.md
         const bool crossing = chunkX != m_lastChunkX || chunkY != m_lastChunkY || chunkZ != m_lastChunkZ;
 
         if (crossing && m_announceUntilMs == 0 && m_zonePort != 0)
@@ -419,10 +376,8 @@ namespace DGS
         if (crossing && (m_announceUntilMs == 0 || nowMs() >= m_announceUntilMs))
         {
             m_announceUntilMs = 0;
-            // ⚠️ ONLY cache the chunk if the query actually SUCCEEDED. It used to be cached either way,
-            // so a failed query was remembered as done: the client kept the previous zone's address and
-            // never asked again for that chunk. A player crossing a border went on talking to the zone
-            // they had just left, permanently — invisible to the one that now owned them.
+            // ONLY cache the chunk if the query SUCCEEDED, or a failed query is never retried and the client
+            // keeps talking to the zone it left.
             if (!queryZone(uuid, chunkX, chunkY, chunkZ)) return;
             m_lastChunkX = chunkX;
             m_lastChunkY = chunkY;
@@ -555,10 +510,8 @@ namespace DGS
             return;
         }
 
-        // ⚠️ NOT TO THE HEAD. It used to, and the head answered by broadcasting the message to every
-        // connection it had — see the note on `m_social`. The social node is where the channels, the
-        // per-uuid rate limit and the ban list live, and it was the one thing in this system nothing
-        // was talking to.
+        // NOT TO THE HEAD: the social node is where the channels, the per-uuid rate limit and the ban list
+        // live. See docs/history/2026-09-07-chat-moved-off-head.md
         if (!m_socialUp) return;
         if (m_social.send(m_social.getSocketFD(), p.getRawData(), p.getSize())) m_txBytes += p.getSize();
     }
@@ -592,9 +545,9 @@ namespace DGS
     /// game is about to overwrite it with whatever comes next anyway.
     static const size_t kMaxQueued = 4096;
 
-    /// Reads the ZONE's broadcast. The other half of the client, and it did not exist.
+    /// Reads the ZONE's broadcast.
     ///
-    /// ⚠️ TWO SOCKETS, TWO PLANES, and only one of them was being read. The TCP link to the head
+    /// TWO SOCKETS, TWO PLANES. The TCP link to the head
     /// carries control — which zone covers your chunk, chat — and the UDP link to the ZONE carries the
     /// world: every entity near you, ten times a second, sealed if the game plane is encrypted
     /// (`UDPSocket::receive` unseals and drops anything that fails to authenticate, so a datagram that

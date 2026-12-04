@@ -158,8 +158,7 @@ cmd_start() {
         "DGS_UDP_KEY=${DGS_UDP_KEY:-demo-group}" "DGS_UDP_MASTER=${DGS_UDP_MASTER:-demo-master}"
         # ⚠️ RULES FOR THE ZONES TOO, NOT ONLY THE VALIDATOR. Both `validador_node.cpp` and
         # `zone_node.cpp` dlopen GAME_MODULE_SO; without it a zone logs "no rules module ... S1 only"
-        # and does not simulate. It used to be passed only to the validator, and zones silently ran
-        # degraded. The path is ABSOLUTE on purpose: nodes launch from the logs directory.
+        # and does not simulate. The path is ABSOLUTE on purpose: nodes launch from the logs directory.
         "GAME_MODULE_SO=$RULES"
     )
 
@@ -218,8 +217,8 @@ cmd_start() {
         exit 1
     fi
 
-    # ⚠️ THE CROWD IS PART OF THE DEMO, NOT A HAND-ROLLED STEP. It used to live in the "next:" block
-    # as a command to paste, and a demo whose `start` produces a world with NOBODY in it looks broken:
+    # ⚠️ THE CROWD IS PART OF THE DEMO, NOT A HAND-ROLLED STEP: a demo whose `start` produces a world
+    # with NOBODY in it looks broken:
     # the game logs in fine, is routed fine, and the panel says "jugadores 0" — every symptom of a
     # problem while there is none to fix. `fill_world` does not log in, so the sealed plane needs the
     # GROUP key here or every datagram it sends is silently dropped.

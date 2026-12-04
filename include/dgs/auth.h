@@ -80,12 +80,9 @@ namespace DGS
 
     /// Announces this node to a peer it has just connected to. A no-op when no secret is configured.
     /// @return whether the write succeeded (true as well when auth is off: nothing to write).
-    /// ⚠️ IT IS SENT EVEN WITH NO SECRET, and that is a deliberate change of meaning: this packet
-    /// says "I am a node", and the MAC is the part that PROVES it. Returning early when no secret was
-    /// configured meant a cluster in its default configuration had no way at all to tell a node from a
-    /// player — which the social node needs, and not for permission: it must never send the chat
-    /// firehose down a zone's link, because a zone drains that link one message per tick and holds it
-    /// to receive BANS. Found by measuring, after the filter that depended on this quietly did nothing.
+    /// IT IS SENT EVEN WITH NO SECRET: this packet SAYS "I am a node", the MAC PROVES it. Without it a
+    /// default cluster could not tell a node from a player, which the social node's fan-out needs.
+    /// See docs/history/2026-09-07-node-announce-without-secret.md
     ///
     /// With no secret the MAC is zeros. A gate that is not enforcing ignores it; a gate that IS
     /// enforcing rejects it, which is the right answer — a node with no secret cannot join a cluster
@@ -187,13 +184,10 @@ namespace DGS
         /// Did this connection ANNOUNCE ITSELF as a node — regardless of whether the secret was
         /// checked, or configured at all?
         ///
-        /// ⚠️ THIS IS NOT `allows()` AND MUST NOT BE USED FOR PERMISSION. `allows()` answers "may this
-        /// do privileged things", and with no secret configured it says yes to everyone. This answers
-        /// a different question — "is this a node or a player" — which a fan-out needs and a permission
-        /// check does not: the social node must not send chat to a zone, whose tick drains that link
-        /// one message at a time and whose reason for holding it is receiving BANS. Measured before
-        /// this existed: chat moved off the head and straight into that queue, where it would have
-        /// delayed the ban path by the entire backlog.
+        /// THIS IS NOT `allows()` AND MUST NOT BE USED FOR PERMISSION. `allows()` answers "may this do
+        /// privileged things" (with no secret: yes to everyone). This answers "is this a node or a player",
+        /// which a fan-out needs: the social node must not send chat down a zone's link, which the zone drains
+        /// one message at a time and holds to receive BANS.
         ///
         /// A node says so by sending `PKT_AUTH`, which every node does on every link it opens; a
         /// player's client never sends one. That works with or without a secret, which is the point.

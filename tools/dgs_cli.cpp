@@ -175,10 +175,8 @@ static int cmdRun(const std::vector<std::string>& args)
         usleep(300000);   // give each node time to bind before the next one (connection ordering)
     }
 
-    // ⚠️ IT USED TO SAY "UP" AND RETURN 0 EVEN WHEN NOTHING STARTED. With a wrong `DGS_BIN_DIR` every
-    // child failed its `execl`, exited 127, and the CLI still announced a running standalone and left
-    // with a success code — so a script driving it could not tell a cluster from an empty room.
-    // A short grace, then the children that survived are counted.
+    // Do not announce "up" unless something is up: after a short grace the children that survived are
+    // counted (a wrong `DGS_BIN_DIR` makes every `execl` fail with 127).
     usleep(400000);
     int alive = 0;
     for (int i = 0; i < g_nchildren; ++i)
@@ -375,14 +373,8 @@ static int cmdLogs(const std::vector<std::string>& args)
 
 int main(int argc, char** argv)
 {
-    // ⚠️ A NODE MUST NOT DIE BECAUSE A PEER HUNG UP. Writing to a socket whose other end has closed
-    // raises SIGPIPE, and its default action is to KILL the process. No node installed this, and the
-    // whole suite stayed green anyway: every test calls `signal(SIGPIPE, SIG_IGN)` before `fork()`, and
-    // a child INHERITS an ignored disposition — so under CTest the nodes survived, and started from a
-    // shell, systemd, Docker or `dgs run` they died the first time a peer disconnected.
-    // Measured with the same binary and the same environment: parent ignoring SIGPIPE -> ran the full
-    // 6 s; ordinary parent -> exit 141 (128 + SIGPIPE) within seconds of the head closing.
-    // A closed peer is an ordinary event: `send` returns EPIPE and the reconnect paths handle it.
+    // A peer hanging up must not kill the process: SIGPIPE's default action is to terminate.
+    // See docs/history/2026-09-03-sigpipe-kills-nodes.md
     std::signal(SIGPIPE, SIG_IGN);
     if (argc < 2) { usage(); return 1; }
     std::string cmd = argv[1];

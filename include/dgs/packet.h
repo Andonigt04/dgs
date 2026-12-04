@@ -206,14 +206,8 @@ namespace DGS
         // [len:4][payload]. `toFramed()` produces that prefix; `PacketFramer` (below) is the receiving
         // accumulator that hands complete packets out of arbitrary recvs.
         //
-        // ⚠️ NETWORK BYTE ORDER, and that is a CHANGE. This code lived only in the vendored copy inside
-        // `haruka-cpp/external/dgs/` and wrote the prefix LITTLE-ENDIAN, while `TCPSocket::send` in this
-        // same repository writes it with `htonl`. Two incompatible framings for one protocol: a
-        // `PacketFramer` fed from a real node's stream read every length byte-swapped — a 34-byte packet
-        // announced 570425344, over MAX_PACKET_SIZE, so the framer declared the stream corrupt and
-        // resynchronised for ever. Nothing caught it because the only users round-tripped
-        // `toFramed()` → `feed()` → `next()` against themselves, where any order agrees with itself.
-        // Aligned here to `htonl` so the framer can actually read what the nodes write.
+        // NETWORK BYTE ORDER (`htonl`), the same as `TCPSocket::send`, so the framer reads what the nodes
+        // write. See docs/history/2026-09-03-framing-endianness.md
         std::vector<uint8_t> toFramed() const
         {
             if (buffer.size() > DGS::MAX_PACKET_SIZE)
@@ -369,14 +363,9 @@ namespace DGS
 
             /// @return false if the handler REJECTED the packet (it threw while decoding it).
             ///
-            /// ⚠️ A MALFORMED PACKET COSTS THAT PACKET, NEVER THE PROCESS. The decoders throw on a short
-            /// or lying buffer — correctly — and nothing here caught it, so the exception unwound out of
-            /// the head's epoll loop and `std::terminate` killed the orchestrator. Found by
-            /// `tools/fuzz/boofuzz_nodes.py` on its SECOND test case: a frame of length 1 holding the
-            /// single byte PKT_ZONE_QUERY (5 bytes on the wire, from anyone — zone queries are open to
-            /// clients, so node authentication does not stand in front of it) took the whole cluster's
-            /// head down. libFuzzer could not see it: in-process, the throw IS the correct outcome; the
-            /// bug was the caller that did not expect one.
+            /// A MALFORMED PACKET COSTS THAT PACKET, NEVER THE PROCESS: decoders throw on a short or lying
+            /// buffer (correctly), and the dispatch catches it. Zone queries are open to clients, so no auth
+            /// stands in front of this. See docs/history/2026-11-28-malformed-packet-terminate.md
             bool dispatch(int fd, Packet& p) {
                 const PacketType type = p.getType();
                 auto it = handlers.find(type);

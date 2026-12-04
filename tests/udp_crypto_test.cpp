@@ -1,13 +1,11 @@
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// udp_crypto_test — the busiest traffic in the system used to travel in clear.
+// udp_crypto_test — the UDP game plane is sealed.
 //
-// TLS covers the TCP control plane. It left the UDP game plane untouched, and that is where the
-// personal data is: **every player's position, twenty times a second, and the zone's broadcast of
-// everyone else's**. Anyone on the path read where every player in a zone was — the same feed the
-// observer token exists to protect — and, since nothing was authenticated either, could forge a
-// position for somebody else's uuid.
+// The UDP plane carries every player's position and the zone's broadcast of everyone else's: in
+// clear, anyone on the path reads it and, unauthenticated, can forge a position for another uuid.
+// See docs/history/2026-09-07-udp-group-key-only.md
 //
-// Each datagram is sealed with AES-256-GCM now: `session(4) || nonce(12) || ciphertext || tag(16)`,
+// Each datagram is sealed with AES-256-GCM: `session(4) || nonce(12) || ciphertext || tag(16)`,
 // with the session id bound in as additional authenticated data so it cannot be swapped.
 //
 //   session 0 → the GROUP key (`DGS_UDP_KEY`). The zone's broadcast uses it, and it must: the same

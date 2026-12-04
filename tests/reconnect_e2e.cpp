@@ -1,20 +1,16 @@
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// RECONNECTION — the path that used to break, with no safety net.
-//
-// `zone_node.cpp` reconnects to the head when a send fails: `tcp_zone_node = DGS::TCPSocket();` and try
-// again. That whole path had NOT ONE test, and on top of that it touched two real `TCPSocket` defects
-// (a pinned family in `connect`, and the rule of three left unimplemented).
+// RECONNECTION — the zone's head-reconnect path (`tcp_zone_node = DGS::TCPSocket();`, try again),
+// which depends on `TCPSocket`'s move semantics and on `receive` returning 0 for a close.
+// See docs/history/2026-09-03-tcpsocket-rule-of-three.md
 //
 // This test does two different things on purpose, because they MEASURE DIFFERENT THINGS:
 //
 //   1. `testDescriptorLeak()` — what actually discriminates the RULE OF THREE.
 //   2. The cut/reconnect cycle — what covers the RECOVERY PATH end to end.
 //
-// ⚠️ And it has to be said which proves what, because I got it wrong at first: removing the move
-// semantics leaves the reconnection cycle GREEN. I checked. The reason is that `connect()` creates a
-// fresh descriptor on every attempt, so the object heals itself — meaning what restores reconnection is
-// that rewrite, not the rule of three. The leak (and the unusable descriptor it leaves behind) only
-// shows up by counting descriptors and reusing the socket, which is (1).
+// Which proves what: the reconnect cycle stays GREEN without move semantics (`connect()` makes a
+// fresh descriptor each attempt, so the object heals itself). The leak only shows by counting
+// descriptors and reusing the socket, which is (1).
 //
 // The cycle: the node is left talking to the head, the connection is CUT from underneath it, and we
 // check that (a) it reconnects and (b) metrics START FLOWING AGAIN — because reconnecting without being
@@ -125,13 +121,9 @@ static const char* kZoneLog = "/tmp/dgs_reconn_zone.log";
 /// Has the zone taken the ORDERLY-CLOSE path (`receive` returned 0), or only noticed later through a
 /// failed `send`? The two paths log different lines, and that is the whole point of this check.
 ///
-/// ⚠️ THIS IS WHAT DISCRIMINATES `TCPSocket::receive` RETURNING 0. That function used to collapse "the
-/// peer hung up" and "nothing arrived yet" into a single -1, so `zone_node`'s `if (bytes == 0)` branch
-/// was UNREACHABLE by construction: a head that closed the connection was only ever noticed later, when
-/// a `send` failed. Everything still worked — which is exactly why it went unseen — but the node was
-/// blind to a clean disconnect and reacted a beat late, through an error path meant for something else.
-/// Counting connections does not discriminate it: the test below stays green either way. Only the log
-/// line does.
+/// THIS IS WHAT DISCRIMINATES `TCPSocket::receive` RETURNING 0 for an orderly close (vs -1 for
+/// "nothing yet"): counting connections stays green either way; only the log line tells the two paths
+/// apart.
 static bool orderlyClosePath()
 {
     std::FILE* f = std::fopen(kZoneLog, "r");

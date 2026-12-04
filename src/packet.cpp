@@ -41,14 +41,9 @@ namespace DGS
         data.angle = read<uint16_t>();
         data.dataSize = read<uint16_t>();
 
-        // ⚠️ `dataSize` COMES OFF THE WIRE AND `data` IS THE LAST MEMBER OF THE STRUCT. It used to be
-        // handed straight to `readRaw`, whose only guard is that the SOURCE has that many bytes — it
-        // never knew the destination is 4096 bytes long. `MAX_PACKET_SIZE` is 65536, so one crafted
-        // packet declaring `dataSize = 60000` and carrying the bytes to back it up wrote 60000 bytes
-        // past a stack `EntityTransfer`. Measured, not deduced: AddressSanitizer reports
-        // "stack-buffer-overflow ... WRITE of size 60000" through this exact line. Reachable over TCP
-        // (zone↔zone entity handoff) and over UDP (a zone's client ingest) — that is remote code
-        // execution territory, from an unauthenticated sender.
+        // `dataSize` COMES OFF THE WIRE and `data` holds 4096: check it before reading, or a crafted packet
+        // writes past a stack `EntityTransfer` (reachable over TCP and UDP, unauthenticated).
+        // See docs/history/2026-09-04-entity-datasize-overflow.md
         if (data.dataSize > MAX_ENTITY_DATA)
             throw std::runtime_error("EntityTransfer dataSize out of range");
 
@@ -305,11 +300,8 @@ namespace DGS
         readPos = 1;
         ZoneListResponse data{};
         data.count = read<uint8_t>();
-        // ⚠️ `count` COMES OFF THE WIRE (0..255) AND `zones` HOLDS MAX_ZONES (16). It was trusted as
-        // is: `count = 0x85` wrote 117 `ZoneInfoPublic` past a stack `ZoneListResponse` — the same
-        // class of bug as `EntityTransfer.dataSize` above. Found by `tests/fuzz/fuzz_packet.cpp` in
-        // under a second ("stack-buffer-overflow ... WRITE of size 44", packet.cpp:308). Reachable
-        // from whoever answers an observer's PKT_ZONE_LIST (DGS::Observer): a rogue head or anyone on the path.
+        // `count` COMES OFF THE WIRE (0..255) and `zones` holds MAX_ZONES (16): clamp it.
+        // See docs/history/2026-11-28-zone-list-overflow.md
         if (data.count > MAX_ZONES) throw std::runtime_error("ZoneListResponse count out of range");
         for (int i = 0; i < data.count; i++)
             data.zones[i] = read<ZoneInfoPublic>();
@@ -419,11 +411,8 @@ namespace DGS
         write<uint8_t>(data.moduleId);
         write<uint8_t>(data.kind);
         // opaque payload (kind=0 MOVEMENT): state predicted by the zone + the client's claim.
-        // ⚠️ IT WENT AS THE RAW STRUCT: sizeof(EntityTransfer) ≈ 4.2 KB per request, 4 KB of it the
-        // payload buffer, ~33 requests/s per player. At 64 players that is ~9 MB/s per zone to the
-        // validator and the zone's `send` blocked — the UDP phase of the tick went to p99 33 ms (measured
-        // by tools/stress/stress_cluster.py with the per-phase histograms). Now the entity is packed the
-        // way it is everywhere else on the wire, honouring `dataSize` (and a move request carries none).
+        // Packed honouring `dataSize` like everywhere else on the wire; a move request carries none.
+        // See docs/history/2026-11-29-validate-req-raw-struct.md
         {
             Packet e; e.pack(data.entity);
             write<uint16_t>((uint16_t)e.getSize());

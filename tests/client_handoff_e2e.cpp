@@ -1,21 +1,10 @@
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 // client_handoff_e2e — does the REAL client ever cause a handoff?
 //
-// It did not, and that made the authority handoff unreachable code in the shipped product. `handoff_e2e`
-// covers the mechanism thoroughly — REASSIGN, at-least-once retry, ghost promotion, the lease released —
-// and it passes. It drives the zone the way the PROTOCOL works: it reports the out-of-bounds chunk to
-// the zone that owns the entity, which is the only thing that can start a handoff (`checkAndTransfer`
-// walks the entities a zone owns and cedes the ones whose chunk has left its bounds).
-//
-// `Client::sendTransform` did the opposite. On a chunk change it asked the head first and then sent to
-// the NEW zone, so the old owner never heard the player had left: it simply stopped receiving updates
-// and the lease GC dropped them a few seconds later. No REASSIGN, no promotion, no lease released —
-// and, worse than any of those, NO SERVER-SIDE STATE TRANSFERRED. The new zone rebuilt the entity out
-// of the client's own datagram, which quietly makes the client the source of truth for its own stats
-// every time it crosses a border.
-//
-// Measured before the fix, with this exact harness: "out of bounds. Transferring" x0, "handoff ACKED"
-// x0, "promoted to real" x0. Nothing was broken; nothing was reached.
+// `handoff_e2e` drives the zone the way the PROTOCOL works (it reports the out-of-bounds chunk to the
+// owner, the only one who can start a handoff). This checks that the REAL `Client::sendTransform`
+// does the same: it must announce the new chunk to its current owner before moving on.
+// See docs/history/2026-09-07-client-border-crossing.md
 //
 // ⚠️ THIS TEST IS NOT `handoff_e2e` WITH A DIFFERENT NAME. That one asks "does the handoff work when
 // somebody triggers it". This one asks "does anybody trigger it", which is a question about the client
@@ -86,10 +75,9 @@ static pid_t spawnZone(const char* bin, int udpPort, int xMin, int xMax, const c
     setenv("CHUNK_Y_MIN", "0", 1); setenv("CHUNK_Y_MAX", "100", 1);
     setenv("CHUNK_Z_MIN", "0", 1); setenv("CHUNK_Z_MAX", "100", 1);
     setenv("CHUNK_SIZE_X", "1000.0", 1);
-    // ⚠️ EL TECHO DE VELOCIDAD ES DEL SERVIDOR, y este test cruza fronteras a propósito dando saltos
-    // que ningún jugador daría. Antes bastaba con que el cliente declarara una velocidad enorme —que
-    // es justo el agujero que `client_claims_e2e` cierra: el anti-trampas preguntaba al sospechoso—,
-    // así que ahora lo declara quien debe, el despliegue.
+    // THE SPEED CAP IS THE SERVER'S, and this test crosses borders on purpose with jumps no player
+    // would make, so the deployment raises it (`CLIENT_MAX_SPEED_MPS`), not the client.
+    // See docs/history/2026-09-07-client-declared-stats.md
     setenv("CLIENT_MAX_SPEED_MPS", "1000000", 1);
     setenv("CHUNK_SIZE_Y", "1000.0", 1);
     setenv("CHUNK_SIZE_Z", "1000.0", 1);
@@ -258,26 +246,10 @@ int main(int argc, char** argv)
 
     std::printf("    S1 rejections: player who DECLARED 400 m/s -> %d · player who declared nothing -> %d\n",
                 sprinterBlocked, silentBlocked);
-    // ⚠️ TWO PLAYERS, THE SAME MOVEMENT, ONE DIFFERENCE. Both walk 9 m every 150 ms; only one of them
-    // declared a speed. S1 allows `maxSpeed * dt + 1 m`, so for the silent player the allowance is the
-    // 1 m of slack and every step is rejected, while for the sprinter it is ~61 m and none should be.
-    // The interval is what makes this enforceable rather than lucky — see the note on `walk`: S1 takes
-    // `dt` from arrival times, and at 50 ms a busy machine bunched the packets enough to reject 10 of
-    // 20 legitimate steps. That jitter sensitivity is S1's own and is written down under
-    // \"What is missing\"; it is not what this phase is measuring.
-    // ⚠️ ESTA FASE MEDIA UN CONTRATO QUE YA NO EXISTE, y su desaparicion es el arreglo. Antes decia:
-    // quien declara 400 m/s pasa y quien no declara nada es rechazado. O sea que los DERECHOS de un
-    // jugador salian de lo que el jugador dijera de si mismo — y `stats.speed` es literalmente el
-    // numero con el que S1 le juzga (`maxDist = maxSpeed * dt + 1 m`). El anti-trampas preguntaba al
-    // sospechoso cual era el limite: con `maxSpeed = 1e9` no se rechazaba un salto jamas.
-    //
-    // La zona ya no se cree nada de eso (ver la entrada UDP de `zone_node`): el techo es del servidor
-    // (`CLIENT_MAX_SPEED_MPS`). Asi que lo que hay que medir aqui es lo contrario de antes — que los
-    // dos reciban EL MISMO TRATO haciendo el MISMO movimiento, declaren lo que declaren. Con el codigo
-    // viejo esta comprobacion se pone roja: eran 0 rechazos contra 15+.
-    //
-    // Que el techo se APLIQUE de verdad, y que un cliente no pueda subirselo, se mide en
-    // `client_claims_e2e` contra una zona con un techo realista y con su contraprueba dentro.
+    // TWO PLAYERS, THE SAME MOVEMENT, ONE DIFFERENCE: only one of them declared a speed. The speed cap
+    // is the SERVER's (`CLIENT_MAX_SPEED_MPS`), so both must get THE SAME TREATMENT whatever they
+    // declare. That the cap is really applied, and that a client cannot raise it, is measured in
+    // `client_claims_e2e`. See docs/history/2026-09-07-client-declared-stats.md
     std::printf("    mismo paseo, uno declara 400 m/s y el otro nada: %d vs %d rechazos\n",
                 sprinterBlocked, silentBlocked);
     check(sprinterBlocked == silentBlocked,

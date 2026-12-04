@@ -143,11 +143,9 @@ namespace DGS
     }
 
     // ── THE GAME PLANE, ENCRYPTED ───────────────────────────────────────────────────────────────
-    // TLS covers the TCP control plane. It leaves the busiest and most personal traffic in the system
-    // in clear: **every player's position, twenty times a second, and the zone's broadcast of everyone
-    // else's**. Anyone on the path reads where every player in a zone is — the same wallhack feed the
-    // observer token was added to protect — and, since nothing was authenticated either, can forge a
-    // position for somebody else's uuid.
+    // TLS covers the TCP control plane, not the busiest and most personal traffic: every player's
+    // position and the zone's broadcast of everyone else's. Unencrypted, anyone on the path reads it (a
+    // wallhack feed) and, unauthenticated, can forge a position for somebody else's uuid.
     //
     // WHY NOT DTLS. A DTLS session is per peer, and a zone's broadcast is one payload to N peers: with
     // DTLS the zone would hold N sessions and encrypt the same snapshot N times, which throws away the
@@ -167,13 +165,12 @@ namespace DGS
     //     nonce gives replay protection, which it does not.
     //   · a client that was issued nothing falls back to `DGS_UDP_KEY`, one value for the whole world.
     // ── PER-SESSION KEYS ────────────────────────────────────────────────────────────────────────
-    // The first version used ONE key for the whole world, and that has a real limit: every client
-    // holds it, so a client that can capture another client's uplink can read it. For the BROADCAST
-    // that changes nothing — everyone receives it anyway, and one key is what lets the zone seal each
-    // frame once instead of once per recipient — but what a player says about THEMSELVES should not
-    // be readable by the player next to them.
+    // ONE key for the whole world would let a client that captures another's uplink read it. For the
+    // BROADCAST that changes nothing (everyone receives it, and one key lets the zone seal each frame
+    // once), but what a player says about THEMSELVES must not be readable by the player next to them.
+    // See docs/history/2026-09-07-udp-group-key-only.md
     //
-    // So a datagram now carries its session in the clear: `session(4) || nonce(12) || ct || tag(16)`,
+    // So a datagram carries its session in the clear: `session(4) || nonce(12) || ct || tag(16)`,
     // and the session id is bound in as ADDITIONAL AUTHENTICATED DATA, so it cannot be swapped for
     // another without the tag failing.
     //   session 0  → the GROUP key (`DGS_UDP_KEY`): the zone's broadcast, and any client that has not
@@ -181,10 +178,8 @@ namespace DGS
     //   session N  → HMAC-SHA256(`DGS_UDP_MASTER`, N). The SERVERS hold the master and derive; a
     //                client is issued only its own key and cannot derive anybody else's.
     //
-    // The LOGIN issues both now, and `Client::applyLoginKeys` adopts them through `setUdpSessionKey`,
-    // so a player needs no key in their environment: they are handed the group key to read the world
-    // and their own to write to it. `client_world_e2e` runs its whole exchange that way and its
-    // counter-proof forgets the keys mid-run to show the client goes deaf without them.
+    // The LOGIN issues both, and `Client::applyLoginKeys` adopts them through `setUdpSessionKey`, so a
+    // player needs no key in their environment: the group key to read the world, their own to write.
     static const size_t UDP_SESSION = 4, UDP_NONCE = 12, UDP_TAG = 16;
     // The session of the last datagram this THREAD opened (see `udpLastSession`). Thread-local because
     // a node may open datagrams on several threads; each reads its own right after its own receive.
@@ -716,15 +711,9 @@ namespace DGS
         if (f >= 0) ::fcntl(fd, F_SETFL, f | O_NONBLOCK);
     }
 
-    /// ⚠️ THIS IS INSURANCE, NOT THE FIX, and the measurement says so plainly. The 80 ms a zone query
-    /// used to cost was Nagle, but the cause was `send` writing the length prefix and the payload
-    /// SEPARATELY — and coalescing them into one write is what removed it: on loopback, 82 ms → 41 ms
-    /// with one end fixed → **0.07 ms** with both. Disabling this option and measuring again gave the
-    /// same 0.07 ms, so it earns nothing on that path and is not credited with it.
-    ///
-    /// It stays for the path that still writes twice: a frame larger than the assembly buffer falls
-    /// back to prefix-then-payload, and that is the pattern Nagle punishes. One setsockopt per
-    /// connection against a 40 ms stall nobody would find twice.
+    /// INSURANCE: the latency fix is the one-write framing in `send` (measured, `TCP_NODELAY` adds
+    /// nothing on top of it). It stays because it is one setsockopt per connection against a 40 ms stall.
+    /// See docs/history/2026-09-07-nagle-two-writes.md
     ///
     /// Right for THIS plane and wrong for a bulk one: these are small messages whose latency is the
     /// product. The UDP game plane never comes through here.
@@ -864,12 +853,10 @@ namespace DGS
 
     /// Builds (or REBUILDS) the TLS context.
     ///
-    /// ⚠️ ROTATION. Certificates are short-lived on purpose (90 days from make_certs.sh, hours from
-    /// cert-manager in k8s/tls/), and a listener lives as long as its node. The context used to be
-    /// built ONCE, so a node kept presenting the certificate it started with until it EXPIRED, and from
-    /// then on every new handshake failed — while cert-manager had renewed the files hours before. The
-    /// files are now re-checked on every `accept`/`connect` (three `stat`s), and a change rebuilds the
+    /// ROTATION: certificates are short-lived (90 days from make_certs.sh, hours from cert-manager), so
+    /// the files are re-checked on every `accept`/`connect` (three `stat`s) and a change rebuilds the
     /// context. A half-rotated pair (new cert, old key) does not load and the old context is kept.
+    /// See docs/history/2026-11-29-tls-cert-rotation.md
     /// Connections already established are unaffected: a TLS session does not need the certificate
     /// after its handshake, and each `SSL` holds its own reference to the context it came from.
     bool TCPSocket::ensureContext(bool server)
@@ -952,15 +939,11 @@ namespace DGS
 
     /// Is there APPLICATION data to read on this descriptor right now?
     ///
-    /// ⚠️ THIS IS NOT THE SAME QUESTION AS `poll`, and the difference froze a whole cluster the first
-    /// time TLS was switched on. Two ways for them to disagree, in opposite directions:
-    ///   · OpenSSL can hold DECRYPTED bytes the kernel no longer has, so `poll` says "nothing" while a
-    ///     message is already in hand;
-    ///   · and the kernel can have bytes that are NOT application data — a TLS 1.3 server sends
-    ///     `NewSessionTicket` right after the handshake — so `poll` says "readable" and the blocking
-    ///     read that follows waits for four bytes that never come. Measured: the validator connected
-    ///     to the head, polled, saw "readable", and hung there for ever with an empty log while the
-    ///     zone waited on it. Nothing in either log said why.
+    /// THIS IS NOT THE SAME QUESTION AS `poll`. They disagree both ways:
+    ///   · OpenSSL can hold DECRYPTED bytes the kernel no longer has (`poll` says "nothing");
+    ///   · the kernel can have bytes that are not application data — TLS 1.3 `NewSessionTicket` after the
+    ///     handshake — so `poll` says "readable" and a blocking read waits for bytes that never come.
+    /// See docs/history/2026-09-04-tls-poll-vs-pending.md
     /// So this asks OpenSSL, which is the only layer that knows: buffered plaintext, or a non-blocking
     /// peek that processes tickets and reports only real data.
     bool TCPSocket::pending(int fd) const
@@ -971,20 +954,13 @@ namespace DGS
         std::lock_guard<std::mutex> g(c->io);
         if (SSL_pending(c->ssl) > 0) return true;
         // The descriptor is already non-blocking (set right after the handshake), so the peek returns
-        // immediately. It used to flip O_NONBLOCK on and off around this call — which was itself a race
-        // as soon as a second thread touched the same descriptor: the other thread's read could land in
-        // the window and come back EAGAIN, or the flag could be restored to a value it never had.
+        // immediately; toggling O_NONBLOCK here would race other threads on the same descriptor.
         char probe = 0;
         const int k = SSL_peek(c->ssl, &probe, 1);
         if (k > 0) return true;
 
-        // ⚠️ A CLOSED CONNECTION IS ALSO SOMETHING TO READ, and saying otherwise hid a hang-up.
-        // The readiness gates ask `poll(fd) && pending(fd)`; when the peer died, `poll` reported the
-        // descriptor readable (that is what EOF looks like) and this said "no application data", so
-        // the node NEVER CALLED `receive` and never got its 0. Measured with TLS on: `zone_node`
-        // logged "Connection with HeadServer lost" — the failed-`send` path — instead of "HeadServer
-        // closed the connection", so the orderly-close branch was unreachable again, this time for a
-        // different reason than the one `receive` records.
+        // A CLOSED CONNECTION IS ALSO SOMETHING TO READ: the readiness gates ask `poll(fd) && pending(fd)`,
+        // and if this said "no data" on EOF the caller would never call `receive` and never get its 0.
         // The question this answers is "will a read make progress", and the end of the connection is
         // progress: the caller reads, gets 0, and tears the link down.
         const int err = SSL_get_error(c->ssl, k);
@@ -1048,10 +1024,8 @@ namespace DGS
             return false;
         }
 
-        // ⚠️ THE BACKLOG WAS 10, and a connection storm is not an attack — it is a restart. Measured:
-        // 96 clients connecting at once and the kernel refused most of them, because ten is the number
-        // of connections allowed to sit between `connect` and this process's next `accept`. A node
-        // that accepts in a loop empties it quickly; ten only ever bought a refusal.
+        // A generous backlog: a connection storm is not an attack, it is a restart.
+        // See docs/history/2026-09-07-listen-backlog-10.md
         if (::listen(socketFD, 512) < 0)
         {
             perror("listen failed");
@@ -1196,18 +1170,11 @@ namespace DGS
 
     // ── NAME RESOLUTION WITH A DEADLINE ────────────────────────────────────────────────────────────
     //
-    // ⚠️ `connect(host, port, timeoutMs)` PROMISED A BOUNDED CALL AND ONLY BOUNDED HALF OF IT. The TCP
-    // connect had a deadline; the `getaddrinfo` before it did not, and resolving a name can take as long
-    // as the resolver likes. Measured on a dev machine: `getaddrinfo("validador")` (a k8s service name,
-    // unknown outside the cluster) took 8 s — and the zone resolves validador/social/persistence INSIDE
-    // its tick, so it did not tick ONCE in 8 s (seen with the /metrics tick counter while testing the
-    // engine's --debug-client). The same freeze as "zone tick froze on head outage", through the door
-    // nobody was watching: a slow DNS, which in a real cluster is a CoreDNS pod restarting.
-    //
-    // Now the lookup runs on its own thread and fills a cache; the caller waits at most what is LEFT of
-    // its deadline. A slow name fails THIS attempt in time (the caller already retries with backoff),
-    // and the lookup keeps going, so the next attempt finds it resolved. Numeric addresses never touch
-    // the resolver. `timeoutMs <= 0` (an unbounded caller) keeps the old blocking behaviour.
+    // `connect(host, port, timeoutMs)` bounds the WHOLE call, name resolution included: the lookup runs
+    // on its own thread and fills a cache, and the caller waits at most what is LEFT of its deadline. A
+    // slow name fails THIS attempt in time (callers retry with backoff) and the lookup keeps going, so the
+    // next attempt finds it resolved. Numeric addresses never touch the resolver. `timeoutMs <= 0` (an
+    // unbounded caller) blocks. See docs/history/2026-11-29-dns-in-zone-tick.md
     namespace
     {
         struct ResolvedAddr
@@ -1478,20 +1445,10 @@ namespace DGS
 
         const uint32_t len = htonl((uint32_t)size);
 
-        // ⚠️ ONE WRITE, NOT TWO, AND IT IS WORTH 80 ms A ROUND TRIP. This used to write the 4-byte
-        // prefix and then the payload as two separate calls — the textbook write-write-read that
-        // Nagle's algorithm exists to punish. The small first segment goes out, the second waits for
-        // its ACK, and the peer's delayed-ACK timer holds that back for 40 ms. Both directions do it,
-        // so a request and its answer cost ~80 ms of nothing at all.
-        //
-        // Measured on LOOPBACK, a zone query to the head — the thing a player does at every chunk
-        // border: **82 ms → 41 ms with one end fixed → 0.07 ms with both**. 1170x, and `TCP_NODELAY`
-        // was measured to add nothing on top of it: the framing was the whole of it.
-        //
-        // There is no two-write path left. A frame of ANY size leaves as one: `writev` on the plain
-        // path, which copies nothing, and one assembled buffer under TLS because `SSL_write` takes one
-        // pointer. Leaving a fallback that wrote twice would have left the 40 ms stall lying in wait
-        // for the first message big enough to reach it.
+        // ONE WRITE PER FRAME, never prefix-then-payload: two small writes are the write-write-read pattern
+        // Nagle + delayed ACK punish with ~40 ms per direction. `writev` on the plain path (copies nothing),
+        // one assembled buffer under TLS (`SSL_write` takes one pointer).
+        // See docs/history/2026-09-07-nagle-two-writes.md
         if (!c->ssl)
         {
             iovec iov[2];
@@ -1541,15 +1498,10 @@ namespace DGS
             if (err == SSL_ERROR_WANT_READ)  { if (!waitFd(fd, POLLIN,  tmo)) return -1; continue; }
             if (err == SSL_ERROR_WANT_WRITE) { if (!waitFd(fd, POLLOUT, tmo)) return -1; continue; }
 
-            // A clean TLS shutdown is an orderly close, like recv() returning 0; anything else is an
-            // error. Collapsing the two would make a peer that hung up look like a quiet one, which is
-            // the bug this function's own comment further down records.
+            // A clean TLS shutdown is an orderly close, like recv() returning 0; anything else is an error.
             //
-            // ⚠️ AND A PEER THAT SIMPLY DIES COUNTS AS ONE, which TLS does not say the same way — see
-            // `tlsIsClosed`. That is exactly the distinction `receive` was fixed to preserve:
-            // `zone_node` keys its head-reconnect on `bytes == 0`. Measured with TLS on,
-            // `reconnect_e2e` went red on precisely that check, so the property the plain path
-            // guarantees was being lost the moment certificates were configured.
+            // A PEER THAT SIMPLY DIES COUNTS AS A CLOSE too (see `tlsIsClosed`): `zone_node` keys its
+            // head-reconnect on `bytes == 0`, and TLS must keep that property of the plain path.
             return tlsIsClosed(err, reason) ? 0 : -1;
         }
         return (ssize_t)got;
@@ -1592,16 +1544,10 @@ namespace DGS
         if (head != 4) return -1;
         uint32_t len = ntohl(netLen);
 
-        // ⚠️ A LENGTH THAT DOES NOT FIT USED TO DESYNCHRONISE THE CONNECTION FOR EVER. This returned
-        // -1 WITHOUT consuming the payload, so the next call read four bytes from the middle of that
-        // payload as a length. Measured with a 277-byte message into a 256-byte reader followed by
-        // three ordinary ones: the three were lost AND one read came back with **255 bytes of garbage
-        // presented as a valid packet** — a node would then decode whatever that happened to be.
-        // Every message after the first is affected, and the connection never recovers on its own.
-        //
-        // A length beyond MAX_PACKET_SIZE cannot be trusted enough to skip: the stream is corrupt (or
-        // the peer is hostile), and the only safe reading is that this connection is finished. It is
-        // reported as a close so the caller's existing path tears it down and reconnects.
+        // A LENGTH THAT DOES NOT FIT FINISHES THE CONNECTION: returning -1 without consuming the payload
+        // would make the next call read a length from the middle of it (desync for ever, garbage presented as
+        // packets). It is reported as a close so the caller tears down and reconnects.
+        // See docs/history/2026-09-04-oversized-length-desync.md
         if (len == 0 || len > DGS::MAX_PACKET_SIZE)
         {
             std::cerr << "[TCPSocket] corrupt frame length " << len

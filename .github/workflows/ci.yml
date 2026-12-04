@@ -1,7 +1,7 @@
 name: CI
 
-# EVERY push, on EVERY branch, and every pull request. It used to be `branches: [main]` only, so work
-# on any other branch — which is where work happens — was never tested until it was merged.
+# EVERY push, on EVERY branch, and every pull request: work happens on branches, and must be tested
+# before it is merged.
 on:
   push:
     branches: ['**']
@@ -72,9 +72,7 @@ jobs:
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="${MONGOCXX_PREFIX}"
 
-      # EVERYTHING the configuration declares. This used to be two hand-kept target lists, and both
-      # rotted the way hand-kept lists do: `social_node` was missing (and went uncompiled for weeks),
-      # and the TSan job's list was short by ELEVEN, which only showed when it finally ran. `ctest`
+      # EVERYTHING the configuration declares, never a hand-kept target list (those rot): `ctest`
       # runs every test CMake registers, so the build must produce every target CMake declares.
       - name: Build
         run: cmake --build build

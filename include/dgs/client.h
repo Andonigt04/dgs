@@ -78,10 +78,8 @@ namespace DGS
 
         /// LOS VEREDICTOS QUE HAN LLEGADO desde la ultima vez que preguntaste.
         ///
-        /// ⚠️ SIN ESTO LA PREDICCION OPTIMISTA ERA UNA MENTIRA. Un juego coloca lo que pides al
-        /// instante —y hace bien, o construir se sentiria a 100 ms— pero luego tiene que poder
-        /// DESHACERLO si el servidor dice que no. Hasta aqui no habia por donde enterarse: pedias, lo
-        /// ponias en tu pantalla, y si te lo rechazaban seguia ahi para ti y para nadie mas.
+        /// This is what makes optimistic prediction honest: a game places what you ask for at once, and must
+        /// be able to UNDO it if the server says no.
         std::vector<ActionAck> pollActionResults();
 
 
@@ -120,11 +118,9 @@ namespace DGS
 
         /// Is there a world clock, and what time is it in the world?
         ///
-        /// Every client used to run its own: the engine's simulation time starts at zero and
-        /// accumulates the local frame delta, and orbits, day/night, weather and tide are all analytic
-        /// functions of that one number — so two players who started five minutes apart were literally
-        /// in different worlds. The login hands out an anchor (epoch, rate, and the server's own clock
-        /// reading) and this advances it with a steady clock. See `applyLoginKeys`.
+        /// Orbits, day/night, weather and tide are analytic functions of the world time, so every client
+        /// must share it: the login (or world_node) hands out an anchor and this advances it with a steady
+        /// clock. See docs/history/2026-09-07-world-clock-per-client.md
         ///
         /// `false` means nobody handed out an anchor, and the caller should keep its own clock rather
         /// than pretend: a wrong world time is worse than an unsynchronised one.
@@ -205,11 +201,8 @@ namespace DGS
     private:
         TCPSocket m_tcp;     // → HeadServer  (control: which zone covers my chunk)
         UDPSocket m_udp;     // → ZoneServer  (the game plane: transforms out, the world in)
-        // ⚠️ CHAT HAS ITS OWN LINK, and it is not a third connection for the sake of it. It used to go
-        // through the head, which fanned every message out to every connection it held — so a player's
-        // zone answer arrived BEHIND everyone else's conversation on the same stream. Measured: 96
-        // chatters took a zone query from 0.07 ms to 43.6 ms with the head at 11% of one core. It was
-        // never CPU; it was one channel carrying two things with different deadlines.
+        // CHAT HAS ITS OWN LINK (to the social node), so a zone answer never waits behind other people's
+        // conversation on the head's stream. See docs/history/2026-09-07-chat-moved-off-head.md
         TCPSocket m_social;  // → SocialNode  (chat, and the rules that go with it)
 
         std::string m_zoneAddr;
@@ -264,13 +257,9 @@ namespace DGS
         void recordHeadRtt(float ms);
 
         std::thread       m_recvThread;
-        // ⚠️ A SECOND THREAD, BECAUSE THE WORLD ARRIVES ON A DIFFERENT SOCKET. `m_udp` was used to SEND
-        // and nothing else — `recvLoop` reads the TCP link to the head, and in a real cluster the head
-        // routes entity transfers to ZONES, not to clients. So a player connected, was routed, sent
-        // their position and saw an empty world: the zone's broadcast, which is the entire game plane,
-        // had no reader. Measured against one live zone at one moment: the client sent 60 transforms
-        // and heard back 0 entities, while a raw UDP socket speaking the same protocol sent 320 and
-        // received 316 datagrams. The datagrams were arriving; nobody read them.
+        // A SECOND THREAD, BECAUSE THE WORLD ARRIVES ON A DIFFERENT SOCKET: `recvLoop` reads the head's TCP
+        // link; this reads the zone's UDP broadcast (the game plane).
+        // See docs/history/2026-09-07-client-never-read-broadcast.md
         std::thread       m_udpThread;
         std::thread       m_socialThread;
         WorldClockFollower m_world;          // see startWorldClock
@@ -283,14 +272,9 @@ namespace DGS
         std::vector<SoundPoint>     m_soundPoints;
         std::vector<uint32_t>       m_gone;
 
-        // ⚠️ ONE READER PER SOCKET. `queryZone` used to read `m_tcp` directly while `recvLoop` was
-        // reading the very same descriptor from another thread. Two consequences, and the second is
-        // worse than the first:
-        //   · the answer was routinely swallowed by `recvLoop` (which discards PKT_ZONE_RESPONSE in its
-        //     `default:`), so the query timed out — measured: 6 of 9 runs;
-        //   · and because `receive()` reads a 4-byte length prefix and then the payload, the two threads
-        //     could split a single message between them and desynchronise the stream for good.
-        // Now `recvLoop` owns the descriptor and hands the response over through this pair.
+        // ONE READER PER SOCKET: `recvLoop` owns the descriptor and hands the zone response over through
+        // this pair. Two readers would swallow answers and could split one message between them.
+        // See docs/history/2026-09-03-client-two-readers-one-socket.md
         std::condition_variable m_zoneCv;
         bool                    m_zoneAnswered = false;
         ZoneResponse            m_zoneResp{};

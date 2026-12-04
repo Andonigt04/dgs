@@ -11,30 +11,12 @@
 //      node would serve it forever and `entities` would grow without bound in long sessions.
 //      Counter-proof: another entity that KEEPS reporting is not purged in the same window.
 //
-//   C) CIRCUIT BREAKER (§2.3). What does the zone do when the arbiter stops answering? This had THREE
-//      layers of defect stacked on top of each other, all three now fixed and asserted here:
-//
-//        Layer 1 — `cbState = 1` appeared NOWHERE in `zone_node.cpp`. The variable was declared, read
-//        in `circuitBreakerOk()` and cleared in two places, but never set. The OPEN state was dead
-//        code by construction, so the head could never see `state = 2`.
-//
-//        Layer 2 — `cbOpenCount` was never reset. Three timeouts across the whole life of the process
-//        exhausted it forever; after that the branch that trips the breaker never ran again. It now
-//        counts CONSECUTIVE failures.
-//
-//        Layer 3 — the one that mattered most, and it was not in the breaker at all: the zone STOPPED
-//        TALKING TO THE HEAD entirely. Root cause, isolated with a probe: `connectToValidator()` ran a
-//        BLOCKING `connect` with no deadline, inside the main loop, on EVERY timeout. Against an
-//        arbiter that listens but does not accept, the first 11 connects succeed instantly (backlog
-//        10) and the twelfth blocks for ~127 s while the kernel retries the SYN. Measured before the
-//        fix: the head received nothing at all — not one metric, not one status report — from t≈8.2 s
-//        to the end of the run, while the zone's own log recorded eleven unanswered validations. The
-//        head went blind exactly when something was wrong.
-//
-//      The fix is threefold: a bounded `connect` (`TCPSocket::connect(..., timeoutMs)`), spaced retries
-//      with exponential backoff instead of one per timeout, and a HALF-OPEN probe so the breaker can
-//      close again — without it `validated` stayed false forever and a recovered validator was never
-//      used again.
+// C) CIRCUIT BREAKER (§2.3). What does the zone do when the arbiter stops answering? Asserted:
+//      1 — the breaker OPENS and the head is told (`state = 2`);
+//      2 — the trip counter counts CONSECUTIVE failures (it can trip again later);
+//      3 — the zone NEVER stops talking to the head while the arbiter is stuck (bounded `connect`,
+//          spaced retries with backoff), and a HALF-OPEN probe lets the breaker close again.
+//    See docs/history/2026-09-03-validator-circuit-breaker.md
 //
 // The observable for (A) and (B) is `ServerMetrics::activeEntities`, published to the head 10 times a
 // second. For (C) it is `ValidatorStatus::state` (0 = no validator · 1 = ok · 2 = breaker open), sent
@@ -103,12 +85,8 @@ static unsigned long long msSinceStart()
 
 /// Worst silence so far, INCLUDING the one still running.
 ///
-/// ⚠️ The gap between two reads is only recorded when the second one arrives — so a silence that lasts
-/// until the end of the run is never recorded at all. That is the failure mode this whole file is about:
-/// a zone frozen inside a blocking `connect` never reads again, so the worst gap stayed at a healthy
-/// 217 ms while the head heard NOTHING for the rest of the test. Caught by running the counter-proof:
-/// with the fix disabled the assertion still passed. A silence has to be measured against the clock, not
-/// against the next thing to arrive.
+/// A silence is measured against the CLOCK, not against the next read: a zone frozen for the rest
+/// of the run never produces a second read, so a gap recorded only on arrival would never show it.
 static unsigned long long worstSilenceMs()
 {
     const unsigned long long last = g_lastReadMs.load();
@@ -116,12 +94,9 @@ static unsigned long long worstSilenceMs()
     return std::max(g_worstSilenceMs.load(), open);
 }
 
-// ⚠️ EVERY FAKE SERVER HERE SERVES EACH CONNECTION ON ITS OWN THREAD. They used to serve one at a
-// time — accept, read it until it closed, accept again — which over plain TCP is invisible: the kernel
-// completes a waiting connection from the backlog without the application. Over TLS the handshake
-// happens INSIDE `accept()`, so a second connector waited for a listener that was busy reading the
-// first one, timed out ("TLS handshake (connect) failed: no detail"), and the test failed under TLS
-// for a reason that had nothing to do with what it measures.
+// EVERY FAKE SERVER HERE SERVES EACH CONNECTION ON ITS OWN THREAD: under TLS the handshake happens
+// INSIDE `accept()`, so a one-at-a-time fake would make a second connector time out for reasons that
+// have nothing to do with what is measured.
 static void fakeHead(std::atomic<bool>& ready)
 {
     DGS::TCPSocket s;
@@ -146,10 +121,8 @@ static void fakeHead(std::atomic<bool>& ready)
             uint8_t buf[8192];
             timeval tv{}; tv.tv_usec = 300000;
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            // ⚠️ A READ TIMEOUT IS NOT A HANG-UP. Bailing out on the first 300 ms of silence forces the zone
-            // to reconnect, and every reconnection loses status reports — which is exactly what is being
-            // measured here. With a blanket `break` only 2 reports arrived in 20 s and it looked like the
-            // zone had stopped reporting: that was the instrument hanging up the phone.
+            // A READ TIMEOUT IS NOT A HANG-UP: breaking on silence would force the zone to reconnect and lose
+            // the very status reports being measured.
             while (!g_done) {
                 const int n = s.receive(fd, buf, sizeof(buf));
                 if (n == 0) break;          // peer really did hang up: go back to accept()
@@ -202,7 +175,7 @@ static void fakeHead(std::atomic<bool>& ready)
 ///   · it stops answering on connections it already holds, and
 ///   · it stops calling accept(), so its accept queue fills up.
 ///
-/// The second half is the one that used to freeze the zone. A full accept queue does not refuse
+/// The second half is what a bounded `connect` must survive. A full accept queue does not refuse
 /// connections — the kernel silently drops the SYN and an unbounded `connect` retries for ~127 s. If
 /// this fake kept accepting while mute, the outage would be far too polite and reverting the bounded
 /// `connect` would no longer be caught by this test.
@@ -295,11 +268,8 @@ static bool waitForActive(int target, int msLimit)
 /// Waits until the head observes a validator state other than `notThis`. @return the state observed.
 /// Waits until the head observes exactly `want`, and reports what it saw last if it never does.
 ///
-/// ⚠️ IT USED TO ACCEPT "ANY STATE OTHER THAN THE BROKEN ONE", and that stopped being good enough the
-/// moment the zone's tick was fixed to its nominal 10 Hz: at twice the rate it asks for twice as many
-/// verdicts, the breaker trips and re-trips more often inside the same wall clock, and the first state
-/// that is not 0 on the way back can perfectly well be 2 (breaker OPEN) rather than 1 (recovered).
-/// "It changed" was never the property under test — "it closed again" is.
+/// The breaker trips and re-trips while the arbiter is mute, so on the way back the first state that
+/// is not 0 can be 2 (OPEN). The property under test is "it closed again" (1), not "it changed".
 static int waitForState(int want, int msLimit)
 {
     const auto t0 = std::chrono::steady_clock::now();
@@ -439,8 +409,7 @@ int main(int argc, char** argv)
                     statusDuring, metricsDuring, worstSilence);
 
         // LAYER 3 — the sharpest assertion in this file, and the one that was failing hardest.
-        // A frozen tick is invisible in `state`; it is only visible as SILENCE. Before the fix the head
-        // received nothing for ~127 s while `connect` retried a dropped SYN. The bound is 1000 ms:
+        // A frozen tick is invisible in `state`; it is only visible as SILENCE. The bound is 1000 ms:
         // metrics go out every ~100 ms and the bounded connect costs at most 500 ms, so anything near a
         // second means the tick stalled on something.
         check(worstSilence < 1000,
@@ -452,15 +421,9 @@ int main(int argc, char** argv)
 
         // LAYERS 1 AND 2 — the breaker actually trips, and the head is told.
         //
-        // ⚠️ THIS USED TO SAMPLE THE STATE ONCE, AFTER THE WINDOW, and that is a coin toss: the state
-        // OSCILLATES while the arbiter is mute. The breaker trips (2), exhausts `CB_MAX_OPEN` and
-        // fails open (0), the retry reconnects (1) and it starts again. CI caught it exactly that way
-        // — the run printed `[status #2] state=0` during the outage and then read `1 -> 1` at the
-        // ends and failed, with the evidence for the property it was asserting sitting in its own
-        // output four lines above the FAILED line.
-        //
-        // What the layer actually promises is that the head IS TOLD, at some point, that the arbiter
-        // is not answering. That is a property of the stream, so it is measured over the stream.
+        // The state OSCILLATES while the arbiter is mute (trips to 2, exhausts `CB_MAX_OPEN` and fails open
+        // to 0, reconnects to 1, again), so sampling it once is a coin toss. The promise is that the head IS
+        // TOLD at some point — a property of the stream, measured over the stream.
         std::printf("    status reports during the outage that were NOT 'ok': %d of %d\n",
                     notOkDuring, statusDuring);
         check(notOkDuring >= 1,

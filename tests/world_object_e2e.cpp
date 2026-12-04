@@ -6,16 +6,9 @@
 //
 // ── PART ONE: can the world contain an OBJECT?
 //
-// It could not, and nothing said so. Every entity in a zone is leased to whoever reports it, and the
-// GC purges anything it has not heard from within `ENTITY_LEASE_MS` — 3 seconds by default. For a
-// player who disconnects that is the point. For a crate on the ground it is fatal: nothing reports a
-// crate, so three seconds after it appears it is gone, and a zone that restores it from the database
-// loses it again just as fast.
-//
-// The symptom looked like a persistence problem, which is what made it hard to see: "there are no
-// objects in my database". There were. They were written in under a second, read back by a fresh zone,
-// broadcast to observers — and then purged, because the model had no way to say that an entity belongs
-// to the WORLD rather than to a client. `STATE_WORLD_OWNED` is that word, and this measures it.
+// Every entity is leased to whoever reports it and the GC purges anything not heard from within
+// `ENTITY_LEASE_MS`. Nothing reports a crate, so `STATE_WORLD_OWNED` says the entity belongs to the
+// WORLD rather than to a client. See docs/history/2026-09-07-world-objects-not-persisted.md
 //
 //   A. an item carrying the bit is still being served well past the lease.
 //   B. THE COUNTER-PROOF, and it is the same item: identical in every respect except the bit, placed
@@ -24,11 +17,8 @@
 //
 // ── PART TWO: does an entity's PAYLOAD survive the next movement update?
 //
-// It did not. `existing = e` replaced the whole struct, and an ordinary movement update carries
-// `dataSize = 0` — which is the entire point of `dataSize`, the 67x bandwidth saving this system's
-// capacity rests on: a player who is only moving does not re-send four kilobytes of inventory. So an
-// inventory survived exactly one tick. Measured against a live zone: a 64-byte payload was broadcast
-// as `dataSize = 64`, and one second of ordinary transforms later as **0**.
+// An ordinary movement update carries `dataSize = 0` ("nothing new about my payload"), so the
+// payload must survive it. See docs/history/2026-09-07-payload-wiped.md
 //
 //   C. the payload is still there after a second of movement.
 //   D. THE COUNTER-PROOF: the movement in those updates was applied all the same. Without it, "the
@@ -148,10 +138,9 @@ static pid_t spawnZone(const char* bin)
     setenv("CHUNK_SIZE_Y", "1000.0", 1);
     setenv("CHUNK_SIZE_Z", "1000.0", 1);
     setenv("ENTITY_LEASE_MS", std::to_string(kLeaseMs).c_str(), 1);
-    // ⚠️ EL TECHO DE VELOCIDAD ES DEL SERVIDOR, y estas fases mueven entidades a sitios muy lejanos a
-    // proposito (otro chunk, otra region) porque el sujeto es el traspaso o la lease, no S1. Antes
-    // colaba porque S1 tenia una puerta de atras —`dt > 2 s -> pasa`— que se ha cerrado: esperar ya
-    // no compra un teletransporte. Asi que el permiso se pide donde corresponde, al despliegue.
+    // THE SPEED CAP IS THE SERVER'S, and these phases move entities far away on purpose (the subject is
+    // the handoff or the lease, not S1), so the deployment raises it, not the client.
+    // See docs/history/2026-09-07-s1-judged-the-connection.md
     setenv("CLIENT_MAX_SPEED_MPS", "1000000", 1);
     setenv("DGS_OBSERVE_TOKEN", kToken, 1);
     setenv("GAME_MODULE_SO", "", 1);          // no rules module: nothing moves underneath us

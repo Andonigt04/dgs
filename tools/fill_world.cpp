@@ -155,11 +155,8 @@ int main(int argc, char** argv)
     const int   headPort  = envInt("FILL_HEAD_PORT", 24434);
     const int   spread    = std::max(1, envInt("FILL_SPREAD_CHUNKS", 8));
     const int   base      = envInt("FILL_CHUNK_BASE", 50);
-    // ⚠️ Y y Z TIENEN SU PROPIA BASE, y antes valian la de X. Con `FILL_CHUNK_BASE=146089` la multitud
-    // acababa en el chunk (146089, 146089, 146089) mientras un juego real aparece en (146089, 3289,
-    // 4190): ciento cuarenta y dos millones de metros de distancia. El cluster funcionaba, el cliente
-    // recibia cero, y no habia nada que mirar porque nadie estaba cerca de nadie. Un juego NO aparece
-    // en la diagonal. Su propio log dice donde esta: divide sus tres coordenadas por el tamano de chunk.
+    // Y AND Z HAVE THEIR OWN BASE: a game does not spawn on the diagonal. Its own log says where it is:
+    // divide its three coordinates by the chunk size.
     const int   baseY     = envInt("FILL_CHUNK_BASE_Y", base);
     const int   baseZ     = envInt("FILL_CHUNK_BASE_Z", base);
     const int   crossers  = envInt("FILL_CROSSERS", 0);
@@ -210,11 +207,9 @@ int main(int argc, char** argv)
         f.x       = chunkM * 0.5f + patrol * std::cos(f.phase);
         f.z       = chunkM * 0.5f + patrol * std::sin(f.phase);
 
-        // ⚠️ A CROSSER STARTS NEAR THE BORDER, ON PURPOSE. Dropped in the middle of a 1 km chunk at a
-        // walking pace it needs 83 seconds to reach the edge — measured, on a 14-second run where not
-        // one of them crossed anything and the handoff the tool exists to show never happened. They
-        // start `FILL_CROSS_START_M` from the edge and move at their own speed, so the first handoff
-        // lands within a couple of seconds and then repeats on a period you can plan a shot around.
+        // A CROSSER STARTS NEAR THE BORDER, ON PURPOSE: from the middle of a 1 km chunk at walking pace it
+        // would take over a minute to reach the edge. They start `FILL_CROSS_START_M` from it, so the first
+        // handoff lands within a couple of seconds and then repeats on a predictable period.
         if (f.crosser)
         {
             f.x = chunkM - std::min(chunkM * 0.9f, envFloat("FILL_CROSS_START_M", 100.0f))
@@ -280,17 +275,10 @@ int main(int argc, char** argv)
                     else { f.x += chunkM; f.chunkX -= 1; crossed = true; }
                 }
 
-                // ⚠️ IT TELLS THE ZONE IT IS LEAVING, and that is the whole handoff.
-                // `checkAndTransfer` scans the entities a zone OWNS and transfers the ones whose chunk
-                // has left its bounds — so the border crossing has to be reported to the zone we are
-                // still talking to. Re-querying the head first and switching straight to the new zone
-                // means the old zone never hears about it: it just stops getting updates and the lease
-                // GC quietly drops the player. Which is exactly what `Client::sendTransform` used to
-                // do — this tool is how that was found, and `client_handoff_e2e` is where it is now
-                // pinned. Measured here first —
-                // a first version did exactly that, and across 20 s of crossings not one zone logged a
-                // handoff. So: announce here, keep reporting to the old owner for
-                // `FILL_ANNOUNCE_MS`, and only then ask the head where to go next.
+                // IT TELLS THE ZONE IT IS LEAVING, and that is the whole handoff: `checkAndTransfer` scans the
+                // entities a zone OWNS, so the crossing must be reported to the zone we are still talking to. Announce
+                // here, keep reporting to the old owner for `FILL_ANNOUNCE_MS`, then ask the head where to go next.
+                // See docs/history/2026-09-07-client-border-crossing.md
                 if (crossed) { f.announceUntil = nowMs() + (uint64_t)announceMs; ++f.crossings; }
             }
 

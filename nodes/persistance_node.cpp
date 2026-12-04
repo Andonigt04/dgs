@@ -41,21 +41,10 @@ static uint64_t nowMs()
     return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-// ⚠️ THIS USED TO `insert_one` EVERY UPDATE, so one entity that kept moving produced one document per
-// update for ever. Measured against a live Mongo: six updates of the same uuid left **six documents**,
-// the collection had **only the `_id_` index** (any lookup by uuid is a full scan) and **no document
-// carried a timestamp**, so there was no way even to tell which of them was the latest — ObjectId's
-// embedded clock has one-second resolution and the write rate is 10-20 Hz per player.
-//
 // What this node is for is RESTORING STATE, so it stores state: one document per entity, upserted,
-// with the time it was written. The audit trail already exists separately, in the CSV `Logger`. Storage
-// stops growing with time and starts being proportional to the number of entities, which is the thing
-// it is actually describing.
-//
-// ⚠️ AND `stats` WERE NEVER STORED AT ALL. Health, speed and damage went into the packet, crossed the
-// validator, reached this node and were dropped on the floor: an entity restored from Mongo came back
-// at zero health. Found by reading a document back for the first time — the write path alone could
-// never have shown it, because nothing ever read.
+// indexed by uuid, with the time it was written and its `stats` (health, speed, damage). Storage is
+// proportional to the number of entities, not to time; the audit trail is the CSV `Logger`.
+// See docs/history/2026-09-04-persistence-upsert-and-stats.md
 void storeEntity(mongocxx::collection& col, const DGS::EntityTransfer& e)
 {
     bsoncxx::builder::stream::document set{};
@@ -191,12 +180,8 @@ std::vector<DGS::EntityTransfer> loadRange(mongocxx::collection& col,
 }
 
 // ── THE SOCIAL PLANE ────────────────────────────────────────────────────────────────────────────
-// ⚠️ THE SOCIAL NODE'S WRITE-THROUGH WAS BEING DROPPED ON THE FLOOR. It sends every guild/ban delta
-// here — its own comment calls this node "source of truth for bans/guilds" — and this node understood
-// nothing but entities, so `tryUnpackEntityTransfer` refused them and the loop moved on. Combined with
-// `SocialState` being a plain local variable in that node, the consequence was concrete and bad: **a
-// restart of the social node unbanned every account**, dissolved every guild and forgot every
-// friendship. A ban that a moderator applied was undone by an operator restarting a process.
+// The social node's write-through lands here and is what it restores from on start-up.
+// See docs/history/2026-09-04-social-restart-unbanned-all.md
 //
 // What is stored and what is NOT, because the choice matters more than the code:
 //   · guild membership (with rank), friendships, account state (ban deadline, reason, permissions);
@@ -381,14 +366,9 @@ static void answerSocialQuery(mongocxx::database& db, DGS::TCPSocket& sock, int 
 
 int main()
 {
-    // ⚠️ A NODE MUST NOT DIE BECAUSE A PEER HUNG UP. Writing to a socket whose other end has closed
-    // raises SIGPIPE, and its default action is to KILL the process. No node installed this, and the
-    // whole suite stayed green anyway: every test calls `signal(SIGPIPE, SIG_IGN)` before `fork()`, and
-    // a child INHERITS an ignored disposition — so under CTest the nodes survived, and started from a
-    // shell, systemd, Docker or `dgs run` they died the first time a peer disconnected.
-    // Measured with the same binary and the same environment: parent ignoring SIGPIPE -> ran the full
-    // 6 s; ordinary parent -> exit 141 (128 + SIGPIPE) within seconds of the head closing.
-    // A closed peer is an ordinary event: `send` returns EPIPE and the reconnect paths handle it.
+    // A peer hanging up must not kill the node: SIGPIPE's default action is to terminate. With it
+    // ignored, `send` returns EPIPE and the reconnect paths handle it.
+    // See docs/history/2026-09-03-sigpipe-kills-nodes.md
     std::signal(SIGPIPE, SIG_IGN);
     DGS::Metrics::init("persistence");   // GET /metrics when METRICS_PORT is set (metrics.h)
     mongocxx::instance instance{};
@@ -396,8 +376,7 @@ int main()
     mongocxx::client   client{mongocxx::uri{mongoUri}};
 
     // The database name is configurable so a test (or a second deployment) can work against its own
-    // data instead of the operator's. It used to be hardcoded, which made an end-to-end test either
-    // impossible or destructive.
+    // data instead of the operator's.
     const char* mongoDb = DGS::envOr("MONGO_DB", "dgs_persistance");
     auto db       = client[mongoDb];
     auto entities = db["entities"];
@@ -492,8 +471,8 @@ int main()
             }
             else if (clientFDs.count(fd))
             {
-                // Non-blocking, framed per connection: see include/dgs/event_loop.h (a peer holding
-                // half a frame used to freeze this whole loop).
+                // Non-blocking, framed per connection (include/dgs/event_loop.h): a peer holding half a
+                // frame cannot freeze this loop. See docs/history/2026-11-28-slowloris-half-frame.md
                 if (!DGS::drainFrames(tcpSocket, fd, framers[fd], again, "Persistence", [&](DGS::Packet& p) {
 
                     // NODE-ONLY PORT. Nothing here belongs to a player: it stores and returns the world's
@@ -562,9 +541,7 @@ int main()
                         return;
                     }
 
-                    // The SOCIAL plane. These used to arrive here and be silently discarded, because this
-                    // node only understood entities — while the social node believed it was writing
-                    // through and its own state was a plain local variable. A restart unbanned everyone.
+                    // The SOCIAL plane (guilds, friendships, account state).
                     if (p.getType() == DGS::PKT_SOCIAL_DELTA)
                     {
                         try {
@@ -603,11 +580,9 @@ int main()
                     DGS::EntityTransfer e{};
                     if (!p.tryUnpackEntityTransfer(e)) return;   // malformed: drop it, stay up
 
-                    // ⚠️ WITH `try`. The Mongo call THROWS when the database does not answer, and nothing
-                    // caught it here: an uncaught exception is `std::terminate`, which means **a MongoDB
-                    // outage killed the entire persistence node with the first entity that arrived**. A
-                    // database failure has to degrade the service, not take it down: the node keeps
-                    // accepting and serving, and the loss is recorded.
+                    // WITH `try`: the Mongo call throws when the database does not answer. A database
+                    // failure degrades the service (the loss is recorded), it does not take it down.
+                    // See docs/history/2026-11-29-mongo-outage-terminate.md
                     bool stored = true;
                     try {
                         storeEntity(entities, e);

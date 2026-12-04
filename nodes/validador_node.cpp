@@ -235,14 +235,9 @@ static void loadGameModule(float csX, float csY, float csZ)
 
 int main()
 {
-    // ⚠️ A NODE MUST NOT DIE BECAUSE A PEER HUNG UP. Writing to a socket whose other end has closed
-    // raises SIGPIPE, and its default action is to KILL the process. No node installed this, and the
-    // whole suite stayed green anyway: every test calls `signal(SIGPIPE, SIG_IGN)` before `fork()`, and
-    // a child INHERITS an ignored disposition — so under CTest the nodes survived, and started from a
-    // shell, systemd, Docker or `dgs run` they died the first time a peer disconnected.
-    // Measured with the same binary and the same environment: parent ignoring SIGPIPE -> ran the full
-    // 6 s; ordinary parent -> exit 141 (128 + SIGPIPE) within seconds of the head closing.
-    // A closed peer is an ordinary event: `send` returns EPIPE and the reconnect paths handle it.
+    // A peer hanging up must not kill the node: SIGPIPE's default action is to terminate. With it
+    // ignored, `send` returns EPIPE and the reconnect paths handle it.
+    // See docs/history/2026-09-03-sigpipe-kills-nodes.md
     std::signal(SIGPIPE, SIG_IGN);
     DGS::Metrics::init("validator");
     auto& mMoveOk   = DGS::Metrics::Registry::get().counter("dgs_validator_move_accepted_total", "Movement claims judged legal");
@@ -271,18 +266,9 @@ int main()
     if (!tcpSocket.listen(tcpPort))         { std::cerr << "[Validator] TCP error on port "  << tcpPort  << std::endl; return 1; }
     if (!headServer.connect(headHost, headPort))  { std::cerr << "[Validator] Failed to connect to HeadServer" << std::endl; return 1; }
     DGS::sendAuth(headServer);
-    // ⚠️ THIS USED TO BE `return 1`, AND IT KILLED THE NODE OVER SOMEBODY ELSE'S START-UP ORDER.
-    // A validator whose persistence node is not up YET would exit — and in a cluster nothing
-    // guarantees an order: Kubernetes starts pods as it pleases, `docker compose up` starts them all at
-    // once, and `tools/demo_cluster.sh` reproduced it every single time (persistence needs a moment to
-    // reach Mongo, the validator gave up in that window and died, leaving the whole demo with no
-    // anti-cheat and a log two lines long).
-    //
-    // The rule the rest of this system already follows is written down in `zone_node`: a node must
-    // start, and keep working, whether or not there is a database. Persistence is where a validator
-    // FORWARDS accepted state; losing it costs durability, not validation, and validation is what this
-    // process is for. It is the same shape as the bug the note below records — a node refusing to
-    // start over something optional — one line above it.
+    // A node starts and keeps working whether or not there is a database: nothing guarantees start
+    // order in a cluster. Persistence is where the validator FORWARDS accepted state; losing it costs
+    // durability, not validation. See docs/history/2026-09-07-validator-dies-without-persistence.md
     //
     // ⚠️ WHAT IS NOT DONE: there is no reconnection. If persistence appears later this node will not
     // notice, and forwarding stays off until it is restarted. Saying so because "it survives" reads
@@ -292,15 +278,9 @@ int main()
     else std::cerr << "[Validator] Persistence unavailable at " << persHost << ":" << persPort
                    << " -> validating anyway, accepted state is NOT forwarded" << std::endl;
 
-    // ⚠️ THIS NODE USED TO REFUSE TO START. It did a BLOCKING read here for an initial `Command` and
-    // `return 1` if it did not arrive — and the head does not send one to an ordinary connection. The
-    // only `Command` anywhere in the system is `Orchestrator::sendResizeCommand`, on a resize, and it
-    // does not even carry chunk sizes. So in a real cluster the validator never came up: it sat
-    // blocked on that read and its log stayed empty, which is exactly how it looked while I was
-    // probing something else.
-    //
-    // The chunk size comes from the ENVIRONMENT, like it does in every other node, and a `Command`
-    // that does arrive may still override it. A node must not depend on a message nobody sends.
+    // The chunk size comes from the ENVIRONMENT, like in every other node; a `Command` that does
+    // arrive may still override it. The head sends no initial Command to an ordinary connection, so
+    // a node must not wait for one. See docs/history/2026-09-04-validator-never-started.md
     float csX = (float)std::atof(DGS::envOr("CHUNK_SIZE_X", "1.0"));
     float csY = (float)std::atof(DGS::envOr("CHUNK_SIZE_Y", "1.0"));
     float csZ = (float)std::atof(DGS::envOr("CHUNK_SIZE_Z", "1.0"));
@@ -356,9 +336,7 @@ int main()
     epoll_ctl(epollFD, EPOLL_CTL_ADD, tcpSocket.getSocketFD(), &ev);
 
     epoll_event events[64];
-    // The zones that ask this validator for verdicts. It was called `cacheFDs` back when a `cache_node`
-    // was meant to sit in between; nothing ever connected to that node and it is gone, so the name now
-    // says what actually connects.
+    // The zones that ask this validator for verdicts.
     std::set<int> zoneFDs;
     std::map<uint32_t, LastKnown> lastKnown;
 
@@ -380,11 +358,9 @@ int main()
                 int bytes = udpSocket.receive(buffer, sizeof(buffer), ip, port);
                 if (bytes <= 0) continue;
 
-                // ⚠️ THIS USED TO REQUIRE AN EXACT SIZE MATCH, and that is how it once discarded an
-                // entire experiment in silence: a proxy truncating at 2048 produced datagrams that no
-                // longer matched, so they were dropped without a word while every counter upstream
-                // reported success (`net_degraded`). Recognition is by TYPE BYTE now, and a decode
-                // that fails says so instead of vanishing.
+                // Recognition is by TYPE BYTE, not exact size, and a decode that fails is logged:
+                // truncated datagrams must not vanish in silence.
+                // See docs/history/2026-09-04-validator-exact-size-drop.md
                 DGS::EntityTransfer e{};
                 DGS::Packet ep;
                 ep.setBuffer(buffer, (size_t)bytes);
@@ -397,9 +373,7 @@ int main()
                     //
                     // UDP reorders routinely on the real internet. When an old sample arrives AFTER a
                     // newer one it carries a large distance and a near-zero `dt`: exactly the signature
-                    // of a teleport. Measured through a degrading proxy (`net_degraded`), that produced
-                    // **13 false violations out of 14 reordering events** — an honest player on a bad
-                    // route accused of cheating, one by one.
+                    // of a teleport. See docs/history/2026-09-03-udp-reorder-false-violations.md
                     //
                     // The sample is neither judged NOR used to update the baseline. Both halves matter:
                     //   · not judging it removes the false positive;
@@ -438,8 +412,8 @@ int main()
             }
             else if (zoneFDs.count(fd))
             {
-                // Non-blocking, framed per connection: see include/dgs/event_loop.h (a peer holding
-                // half a frame used to freeze this whole loop).
+                // Non-blocking, framed per connection (include/dgs/event_loop.h): a peer holding half a
+                // frame cannot freeze this loop. See docs/history/2026-11-28-slowloris-half-frame.md
                 if (!DGS::drainFrames(tcpSocket, fd, framers[fd], again, "Validator", [&](DGS::Packet& p) {
 
                     // NODE-ONLY PORT: only zones ask for verdicts here. Unauthenticated, anyone could ask
@@ -450,9 +424,8 @@ int main()
                     if (p.getType() == DGS::PKT_VALIDATE_REQ)
                     {
                         // P2: request-ack from the zones (ownerZone predicts, the validator arbitrates).
-                        // ⚠️ A short request used to throw straight out of `main` (std::terminate): found by
-                        // `tests/malformed_e2e.cpp`, one truncated PKT_VALIDATE_REQ killed the arbiter. A bad
-                        // packet costs that packet; the node keeps judging.
+                        // A bad packet costs that packet; the node keeps judging.
+                        // See docs/history/2026-11-28-malformed-packet-terminate.md
                         DGS::ValidateRequest req{};
                         try { req = p.unpackValidateRequest(); }
                         catch (const std::exception& ex) {

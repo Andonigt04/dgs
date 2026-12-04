@@ -1,28 +1,18 @@
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 // social_persist_e2e — a ban has to survive a restart.
 //
-// `SocialState` was a plain local variable in `social_node`: every guild, ban, friendship and
-// permission lived only in that process. It did send its deltas to the persistence node — its own
-// comment calls that node "source of truth for bans/guilds" — but that node understood nothing except
-// entities and dropped them without a word. So the situation was concrete and bad: **restarting the
-// social node unbanned every account.** A moderator's decision, undone by an operator restarting a
-// service.
-//
-// Two halves had to exist for either to be worth anything, and a third that only showed up once the
-// first two were in place:
-//
-//   1. persistence has to STORE the social plane (guild membership with rank, friendships, account
-//      state) — and deliberately NOT parties, which are session-scoped;
-//   2. the social node has to ASK for it back on start-up;
-//   3. and it has to REPLAY state to a subscriber that connects. It never did: bans were broadcast at
-//      the instant they happened and never again, so a zone that started later served a banned account
-//      happily. Without this, restoring state into memory changes nothing in the world.
+// Three things must hold:
+//   1. persistence STORES the social plane (guild membership with rank, friendships, account state)
+//      — and deliberately NOT parties, which are session-scoped;
+//   2. the social node ASKS for it back on start-up;
+//   3. and REPLAYS state to a subscriber that connects (or restoring changes nothing in the world).
+// See docs/history/2026-09-04-social-restart-unbanned-all.md
 //
 // The phases below separate those, so a pass says which one works:
 //   A. control — a subscriber connecting to the SAME live node hears about a ban issued before it
 //      arrived. That is (3) alone, with no database involved.
 //   B. the subject — the node is killed and a NEW process started. A subscriber connecting to it must
-//      still hear the ban. That is (1) + (2), and it is the check that used to be impossible.
+//      still hear the ban. That is (1) + (2).
 //   C. counter-proof — an account that was never banned is not announced to anybody, so "it heard a
 //      ban" cannot be satisfied by a node that simply announces everything.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────

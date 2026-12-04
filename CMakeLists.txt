@@ -112,8 +112,7 @@ add_executable(dgs tools/dgs_cli.cpp)   # §3.8 (P8): installer/deployer/CLI (ru
 # working viewer from a broken one.
 add_executable(demo_player tools/demo_player.cpp ${COMMON_SRCS})
 
-# The one number nobody had: how many players ONE zone actually holds, and what gives way first.
-# Everything else in this project is measured; this was the gap.
+# How many players ONE zone actually holds, and what gives way first.
 add_executable(load_zone tools/load_zone.cpp ${COMMON_SRCS})
 target_link_libraries(load_zone Threads::Threads)
 
@@ -155,7 +154,7 @@ add_executable(logger_test tests/logger_test.cpp ${COMMON_SRCS})
 add_executable(cli_test tests/cli_test.cpp)
 
 # What anyone on the path can read. Needs certificates: `./tools/tls/make_certs.sh /tmp/dgs-tls`.
-# The UDP game plane: positions and the zone's broadcast used to travel in clear.
+# The UDP game plane (positions and the zone's broadcast) is sealed.
 add_executable(udp_crypto_test tests/udp_crypto_test.cpp ${COMMON_SRCS})
 target_link_libraries(udp_crypto_test Threads::Threads)
 
@@ -255,8 +254,8 @@ add_executable(action_e2e_test tests/action_e2e.cpp ${COMMON_SRCS})
 target_link_libraries(action_e2e_test Threads::Threads)
 
 # Ghosts and authority handoff between zones: what separates a distributed world from a single server.
-# An entity crossing a border must not be able to vanish: the handoff is at-least-once now.
-# A player is told about what is near them: the zone's egress used to grow as N x N.
+# An entity crossing a border must not be able to vanish: the handoff is at-least-once.
+# A player is told about what is near them (interest management).
 add_executable(interest_e2e_test tests/interest_e2e.cpp ${COMMON_SRCS})
 target_link_libraries(interest_e2e_test Threads::Threads)
 
@@ -330,7 +329,7 @@ if (DGS_HAVE_MONGO)
     add_executable(restore_e2e_test tests/restore_e2e.cpp ${COMMON_SRCS})
     target_link_libraries(restore_e2e_test Threads::Threads)
 
-    # A ban must survive a restart of the social node: it used to be undone by restarting a process.
+    # A ban must survive a restart of the social node.
     add_executable(social_persist_e2e_test tests/social_persist_e2e.cpp ${COMMON_SRCS})
     target_link_libraries(social_persist_e2e_test Threads::Threads)
 endif()
@@ -497,8 +496,7 @@ endif()
 # PLAYER PORTS (include/dgs/player_listener.h): head, social_node and world_node open one by default
 # (24434, 24440, 24441). Every test starts with them OFF and the tests that exercise one set their own,
 # in the 21xxx range: tests that start several nodes in parallel would fight over a fixed port.
-# (⚠️ The defaults used to be 424xx, INSIDE Linux's ephemeral range (32768-60999): on a dev machine an
-# outgoing browser connection was holding local port 42434 and every head failed to start — "bind
-# failed". That is why every DGS port moved to 244xx.)
+# (DGS ports are 244xx, outside Linux's ephemeral range 32768-60999, so an outgoing connection can
+# never be holding one. See docs/history/2026-09-03-test-ports-ephemeral-range.md)
 get_property(_dgs_all_tests DIRECTORY PROPERTY TESTS)
 set_property(TEST ${_dgs_all_tests} APPEND PROPERTY ENVIRONMENT "PLAYER_PORT=0;WORLD_PLAYER_PORT=0;SOCIAL_PLAYER_PORT=0")

@@ -1,22 +1,8 @@
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 // restore_e2e — a zone that comes back with its world still in it.
 //
-// A zone used to start EMPTY, always, and there was nothing anyone could do about it: BOTH ends of
-// persistence were orphaned.
-//
-//   · Nothing could READ. `persistance_node` only ever called `insert_one`; there was no `find`
-//     anywhere in the repository. Whatever was in Mongo was unreachable.
-//   · Nothing ever WROTE, either — in a live cluster. The write path was reachable only by sending the
-//     persistence node a raw PKT_ENTITY_TRANSFER over TCP, and nobody does: the zone sends the
-//     validator a PKT_VALIDATE_REQ, the validator answers an ACK and forwards nothing, and the
-//     `cache_node` that would have relayed one had no client at all (it has since been deleted).
-//     Measured before writing any of this, with head + validator + persistence + zone + four players
-//     running for five seconds:
-//     `Entity stored` 0, documents in Mongo 0.
-//
-// So this test could not have been written at all, and neither half could be added without the other:
-// restoring from a database nothing writes to is theatre, and writing to one nothing reads from is a
-// slow delete. What is checked here is the whole loop, end to end:
+// Persistence end to end, both halves: the zone writes (write-through) and a zone restores its region
+// on start-up. See docs/history/2026-09-04-zone-restore-and-write-through.md
 //
 //     players -> zone A -> persistence -> Mongo -> [zone A killed] -> zone B -> broadcast
 //

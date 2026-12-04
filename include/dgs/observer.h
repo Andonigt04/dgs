@@ -3,9 +3,7 @@
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 // THE OBSERVER FEED, as a library: what the cluster looks like from outside, with no window attached.
 //
-// It used to live inside `views/dgs_viewer.cpp`, a raylib window that drew the zones as boxes. The
-// window is gone (the engine's `--debug-client` draws the same picture with the engine's own camera
-// and coordinates); what was worth keeping is this — the part that says whether the picture is TRUE:
+// The engine's `--debug-client` draws it; this is the part that says whether the picture is TRUE:
 //
 //     [head] --ZoneListResponse (TCP)--> [observer]   the boxes: who serves what
 //     [zone] <--PKT_OBSERVE + token (UDP)- [observer]  "add me to your broadcast"
@@ -68,9 +66,7 @@ namespace DGS
         bool onDatagram(const uint8_t* data, int n, uint64_t nowMs)
         {
             if (!data || n <= 0) return false;
-            // Every datagram is a `Packet` and byte 0 is its type. (It used to be recognised by its
-            // exact SIZE, back when the zone broadcast the raw struct; since `dataSize` is honoured an
-            // entity is 62 bytes plus its payload and a size rule cannot express that.)
+            // Every datagram is a `Packet` and byte 0 is its type (an entity's size varies with its payload).
             Packet p;
             p.setBuffer(data, (size_t)n);
             if (p.getType() == PKT_ENTITY_TRANSFER)
@@ -222,10 +218,9 @@ namespace DGS
         }
 
     private:
-        /// "::ffff:127.0.0.1" → "127.0.0.1". ⚠️ The zone's datagrams arrive from an IPv4-MAPPED address
-        /// on a dual-stack socket while the keys come from the head's list in plain IPv4, so without
-        /// this an ACK never matched its zone: no RTT, and every zone neither acked nor rejected.
-        /// observer_e2e caught it — and the old dgs_viewer had the same bug, unnoticed.
+        /// "::ffff:127.0.0.1" → "127.0.0.1": zone datagrams arrive from an IPv4-MAPPED address on a
+        /// dual-stack socket, while the keys come from the head's list in plain IPv4.
+        /// See docs/history/2026-11-29-ipv4-mapped-ack.md
         static std::string plainAddr(const std::string& a)
         {
             static const std::string mapped = "::ffff:";

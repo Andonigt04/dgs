@@ -3,11 +3,9 @@
 
 // Reading TCP connections from a single-threaded epoll loop WITHOUT ever blocking on one peer.
 //
-// ⚠️ Every node's loop used to call `TCPSocket::receive`, which reads a WHOLE frame and waits until it
-// has it. A connection that sent a length prefix and half a payload — and then simply held the socket
-// open — froze that node for everybody else, indefinitely. Found by `tools/fuzz/boofuzz_nodes.py` on the
-// head (case 703: `00 00 00 02 07`, five bytes, no credentials needed) and then confirmed by hand on the
-// social node too, whose port is open to players. `tests/malformed_e2e.cpp` pins it for every node.
+// `TCPSocket::receive` reads a WHOLE frame and blocks until it has it, so a peer holding half a
+// frame would freeze a single-threaded loop for everybody.
+// See docs/history/2026-11-28-slowloris-half-frame.md
 //
 // `drainFrames` reads what is THERE (`receiveSome`, non-blocking), keeps a partial frame in the
 // connection's own `PacketFramer`, and hands over only complete packets.

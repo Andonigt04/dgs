@@ -1,18 +1,10 @@
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 // client_world_e2e — can a player see anybody else?
 //
-// The answer was no, and nothing said so. `DGS::Client` used its UDP socket to SEND and nothing else:
-// `recvLoop` read the TCP link to the head, and in a real cluster the head routes entity transfers to
-// ZONES, not to clients. So `pollEntities()` and `pollGhosts()` — which is what an engine renders other
-// players from — were fed by nothing. A player connected, was routed, sent their position, and stood
-// in an empty world.
-//
-// It was invisible from inside the test suite because every other test stands up its own fake: the
-// harness sends the client an entity over TCP and the client duly reports it, which pins the plumbing
-// and not the path. Measured against one live zone at one moment, before the fix: the real client sent
-// 60 transforms and heard back **0 entities and 0 ghosts**, while `fill_world` — a raw UDP socket
-// speaking the same protocol, at the same time, to the same zone — sent 320 and received **316
-// datagrams**. The datagrams were arriving. Nobody read them.
+// The real `DGS::Client` must READ the zone's UDP broadcast: `pollEntities()`/`pollGhosts()` are
+// what an engine renders other players from. Fakes that hand the client entities over TCP pin the
+// plumbing, not the path, so this runs against a live zone.
+// See docs/history/2026-09-07-client-never-read-broadcast.md
 //
 // What is checked here is what a player would notice:
 //   A. somebody standing next to you SHOWS UP.
@@ -177,10 +169,8 @@ static pid_t spawnHead(const char* bin)
 /// Another player, driven the way `fill_world` drives one: a plain UDP socket sending transforms at
 /// the zone's front door. Not a `DGS::Client`, on purpose — the subject is what OUR client RECEIVES,
 /// and a second client would double the thing under test.
-/// ⚠️ EACH EXTRA SEALS AS ITSELF (`sealAs`). They used to seal with whatever this process held — the
-/// client's own session — while claiming other uuids, and the zone took it. That was the impersonation
-/// hole the zone now closes (a datagram speaks only for the session that sealed it), so a stand-in
-/// player has to do what a real one does: speak with its own session key.
+/// EACH EXTRA SEALS AS ITSELF (`sealAs`): a datagram speaks only for the session that sealed it, so a
+/// stand-in player must use its own session key. See docs/history/2026-11-29-udp-identity.md
 struct Extra
 {
     DGS::UDPSocket sock;
@@ -324,14 +314,10 @@ int main(int argc, char** argv)
     }
 
     // ══ E. Proximity chat ════════════════════════════════════════════════════════════════════════
-    // ⚠️ `CHAT_LOCAL` WAS IMPLEMENTED BY NOBODY. The social node returns early for it — "the owning
-    // zone emits it" — and the zone had zero mentions of chat: a message on that channel went nowhere
-    // at all. It belongs to the zone because "local" means who is NEAR you, which is the one thing the
-    // zone knows and the social node must never have to learn.
-    //
-    // So it takes the same wire as a position, and the same filter: the neighbour 20 m away hears it,
-    // the player 4 km away does not. That second half is the counter-proof — without it, "chat works"
-    // would also pass on a zone shouting every word at everybody, which is what the head used to do.
+    // `CHAT_LOCAL` belongs to the zone because "local" means who is NEAR you. Same wire as a position,
+    // same filter: the neighbour 20 m away hears it, the player 4 km away does not. The second half is the
+    // counter-proof — without it "chat works" would also pass on a zone shouting every word at everybody.
+    // See docs/history/2026-09-07-local-chat-unimplemented.md
     if (up)
     {
         Extra near2{ {}, kNear, 0, 560.0f };
@@ -369,10 +355,8 @@ int main(int argc, char** argv)
     }
 
     // ══ D. Where the keys came from ══════════════════════════════════════════════════════════════
-    // ⚠️ EVERYTHING ABOVE HAPPENED ON AN ENCRYPTED PLANE, and this process was never given a key: no
-    // `DGS_UDP_KEY`, no `DGS_UDP_SESSION_KEY` in its environment. The zone seals its broadcast and
-    // refuses anything whose tag does not check out, so the only way (A) could have passed is that the
-    // client adopted what the login handed it — which is the plumbing that did not exist.
+    // EVERYTHING ABOVE HAPPENED ON AN ENCRYPTED PLANE, and this process was never given a key in its
+    // environment: the only way (A) could pass is that the client adopted what the login handed it.
     //
     // The counter-proof is the same client with the keys forgotten: it must go deaf. Without it, "the
     // login works" would also pass on a build where the encryption had quietly switched itself off.

@@ -103,12 +103,9 @@ static void fakeHead(std::atomic<bool>& ready)
                     const DGS::EntityReassign ra = r.unpackEntityReassign();
                     if (ra.ack != 0) break;          // our own answer bouncing back
                     if (ra.entityUuid == kOutside) ++g_reassignOutside;
-                    // ⚠️ THE ACK IS REQUIRED, and this fake used to be silent. The handoff is
-                    // at-least-once now: a zone HOLDS the entity until the head confirms it was
-                    // routed, precisely so that a head that cannot route it (or is not there) can no
-                    // longer make the entity vanish. A stub that never answers is a head that never
-                    // routes, so the zone kept it and this test read 3 active instead of 2 — the test
-                    // was right to notice, and the fix is to answer like the real head does.
+                    // THE ACK IS REQUIRED: the handoff is at-least-once, so a zone HOLDS the entity until the head
+                    // confirms it was routed. A stub that never answers is a head that never routes.
+                    // See docs/history/2026-09-04-handoff-ack.md
                     DGS::EntityReassign answer = ra;
                     answer.ack = 1;                  // routed: the zone may let go
                     DGS::Packet pa; pa.pack(answer);
@@ -216,7 +213,7 @@ int main(int argc, char** argv)
         sendEntity(udp, kBorder, 99, 50, 50);
         // (3) OUTSIDE: authority handoff. The entity is the zone's FIRST (inside, at the very edge) and
         // then steps out — a zone hands off what it HAS; an entity that was never here and reports from
-        // outside is not adopted (zone_node: no re-adoption, the stress test's 6-handoffs-per-crossing).
+        // outside is not adopted. See docs/history/2026-11-29-readoption-handoff-loop.md
         sendEntity(udp, kOutside, 100, 50, 50, 995.0f);
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         sendEntity(udp, kOutside, 101, 50, 50, 1.0f);   // 6 m further: across the border

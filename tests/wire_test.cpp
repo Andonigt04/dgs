@@ -61,10 +61,8 @@ static void roundTripEntity()
 }
 
 // ── The SIZE on the wire, pinned ────────────────────────────────────────────────────────────────
-// A round trip proves the bytes survive, not that there are few of them. The UDP paths used to send
-// `sizeof(EntityTransfer)` — the whole 4160-byte struct, 4096 of it the `data[]` blob that is empty
-// for a player who is only moving — and nothing in the suite would have noticed if they went back to
-// it. The fan-out is N x N, so this number IS the capacity of a zone.
+// A round trip proves the bytes survive, not that there are few of them. The fan-out is N x N, so
+// this number IS the capacity of a zone. See docs/history/2026-09-04-broadcast-full-struct.md
 static void entityWireSizeHonoursDataSize()
 {
     DGS::EntityTransfer bare{};

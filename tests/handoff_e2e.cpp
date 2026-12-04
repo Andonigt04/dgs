@@ -150,11 +150,9 @@ static void subscribe(DGS::UDPSocket& udp)
 
 /// @return how many distinct entities the zone is STILL broadcasting at the end of `ms`.
 ///
-/// ⚠️ THE TTL AND THE DRAIN ARE BOTH LOAD-BEARING. The first version used the viewer's default 5 s TTL
-/// and did not drain first, so a single datagram received at the start of the window kept the count at
-/// 1 for the whole window — an entity that had been erased a moment later still read as present. The
-/// counter-proof exposed it: with the fix reverted, phase C stayed GREEN. It was measuring "was it
-/// there at some point", not "is it there now", which is the whole question.
+/// THE TTL AND THE DRAIN ARE BOTH LOAD-BEARING: without them one datagram at the start of the window
+/// keeps an entity "present" after it was erased. The question is "is it there NOW", not "was it there
+/// at some point".
 static size_t watch(DGS::UDPSocket& udp, int ms)
 {
     uint8_t buf[8192];
@@ -202,10 +200,9 @@ int main(int argc, char** argv)
     if (zone == 0) {
         if (!std::getenv("HANDOFF_E2E_VERBOSE")) std::freopen("/dev/null", "w", stdout);
         setenv("ZONE_UDP_PORT",      std::to_string(kZoneUdp).c_str(), 1);
-    // ⚠️ EL TECHO DE VELOCIDAD ES DEL SERVIDOR, y este test cruza fronteras a propósito dando saltos
-    // que ningún jugador daría. Antes bastaba con que el cliente declarara una velocidad enorme —que
-    // es justo el agujero que `client_claims_e2e` cierra: el anti-trampas preguntaba al sospechoso—,
-    // así que ahora lo declara quien debe, el despliegue.
+    // THE SPEED CAP IS THE SERVER'S, and this test crosses borders on purpose with jumps no player
+    // would make, so the deployment raises it (`CLIENT_MAX_SPEED_MPS`), not the client.
+    // See docs/history/2026-09-07-client-declared-stats.md
         setenv("CLIENT_MAX_SPEED_MPS", "1000000", 1);
         setenv("HEAD_SERVER_HOST",   "127.0.0.1", 1);
         setenv("HEAD_SERVER_PORT",   std::to_string(kHeadPort).c_str(), 1);
@@ -259,8 +256,8 @@ int main(int argc, char** argv)
     check(released, "and once the head confirms it is routed, the zone releases the entity");
 
     // ══ B. The head cannot route it: the zone must KEEP it ═══════════════════════════════════════
-    // This is the case that used to lose the entity while every socket call reported success: the head
-    // drops an unroutable reassign in silence and the ceding zone had already erased it.
+    // The head drops an unroutable reassign in silence; the ceding zone must still have the entity.
+    // See docs/history/2026-09-04-handoff-ack.md
     g_ackMode = 2;
     feedInside();
     check(waitMetric(1, 4000), "a second player is served from inside the region");

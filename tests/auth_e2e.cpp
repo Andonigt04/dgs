@@ -1,14 +1,9 @@
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 // auth_e2e — who is allowed to be a node.
 //
-// Nothing between the nodes was authenticated. Anyone who could reach the head's TCP port could send
-// one `PKT_METRICS` and be registered as a zone — and the head then routes entities to it:
-// reassignments, entity state, region blobs. The same everywhere else: connect to the validator and
-// ask it to bless a movement, to persistence and write the world, to the social node and ban any
-// account. Not one of those ports asked a single question.
-//
-// A node now proves it holds `DGS_CLUSTER_SECRET` with a `PKT_AUTH` carrying a nonce, a timestamp and
+// A node proves it holds `DGS_CLUSTER_SECRET` with a `PKT_AUTH` carrying a nonce, a timestamp and
 // `HMAC-SHA256(secret, nonce||timestamp)`. The secret never travels.
+// See docs/history/2026-09-04-node-auth.md
 //
 // The four things checked here, each the counter-proof of the next:
 //   A. WITH the secret, a real zone registers and the head serves it — otherwise "the impostor was

@@ -172,19 +172,9 @@ static void angleToQuat(uint16_t angle, float rot[4])
     rot[3] = cosf(halfYaw);
 }
 
-// ⚠️ THE HANDOFF USED TO LOSE ENTITIES, AND IT DID IT IN SILENCE. This function sent the reassign and
-// the state and then erased the entity UNCONDITIONALLY — both `send` results ignored. Three ways for
-// an entity to cease to exist anywhere:
-//   · the head is down or reconnecting: the writes fail, the entity is erased anyway;
-//   · the head cannot route the chunk (`targetFD == -1`): it drops the reassign without a word;
-//   · the forward to the new owner fails: same, nobody is told.
-// Nothing owned it afterwards, no counter moved, and the logs said "Transferring...".
-//
-// It is now AT-LEAST-ONCE: the entity stays here, owned and simulated, until the head answers
-// `ack = 1` ("routed, you may let go"). `ack = 2` means no zone covers that chunk, so keeping it is
-// the only correct thing to do. Un-acked handoffs are re-sent on a throttle. The failure mode changed
-// from "the entity vanishes" to "the entity lingers in the wrong zone for a moment", which is visible,
-// recoverable, and bounded by the ordinary lease.
+// AT-LEAST-ONCE handoff: the entity stays here, owned and simulated, until the head answers
+// `ack = 1` ("routed, you may let go"). `ack = 2` means no zone covers that chunk, so it is kept.
+// Un-acked handoffs are re-sent on a throttle. See docs/history/2026-09-04-handoff-ack.md
 // The joints between the entities this zone owns (group.h): a tractor and its trailer cross zones as
 // ONE unit. Global like the module state above — the free functions of the tick need it.
 static DGS::JointGraph g_joints;
@@ -349,38 +339,13 @@ void emitGhostDeltas(DGS::TCPSocket& tcp,
     }
 }
 
-// ⚠️ THE BROADCAST USED TO SEND THE WHOLE STRUCT: `sizeof(EntityTransfer)`, 4160 bytes, of which 4096
-// are the `data[]` blob that is EMPTY for a player who is only moving. `dataSize` exists precisely so
-// that those bytes need not travel, and this path ignored it — while `Packet::pack(EntityTransfer)`,
-// already used on the TCP paths, has always honoured it. The format was not missing; the UDP path was
-// bypassing it with a raw memcpy of the struct.
+// The broadcast packs with `dataSize` (a moving player's empty 4 KB blob does not travel), every
+// datagram carries its `PacketType` in byte 0, and the snapshot is serialised ONCE per tick.
+// See docs/history/2026-09-04-broadcast-full-struct.md
 //
-// Measured, with `dataSize = 0`: 4160 B → 62 B, **67x less**. It matters because the fan-out is N x N
-// — every client gets every entity, every tick — so the zone's egress at 64 players was 174 MB/s and
-// 21 Mbit/s DOWN PER CLIENT, which rules out 64 players on a domestic line long before the CPU
-// notices. It is the wire, not the simulation, that was the wall.
-//
-// It also removes a fragile rule: the receivers used to recognise an entity BY ITS EXACT SIZE. That
-// is how `net_degraded` once silently dropped everything (a proxy truncated at 2048 and the validator,
-// comparing sizes, discarded in silence). Now every datagram carries its `PacketType` in byte 0, the
-// same discriminator the rest of the protocol uses.
-//
-// Serialising is done ONCE PER TICK, not once per client: the same snapshot goes to everybody, and
-// packing it per recipient made the CPU cost N x N as well, for identical bytes.
-// ⚠️ EVERY CLIENT USED TO GET EVERY ENTITY, so a zone's egress grew as N x N. Measured: at 64 players
-// that was 175 MB/s out of one zone and **21 Mbit/s DOWN PER CLIENT** before `dataSize` was honoured,
-// and 2.6 MB/s after — better, but still quadratic, and the load ramp showed the tick going over
-// budget at 128 because of the sheer NUMBER of datagrams (about 7 us of `sendto` each, 16384 of them
-// per tick). Bytes were the first wall; datagram count is the second, and both are the same mistake:
-// telling everybody about everything.
-//
-// A player is sent what is NEAR them. `INTEREST_RADIUS_M` = 0 keeps the old behaviour, which is what
-// the measurements compare against.
-//
-// It is worth being blunt about what this does NOT fix: a crowd standing in one place still sees each
-// other, so a hundred players in a market square is still a hundred squared. Interest management buys
-// scale for a world that is SPREAD OUT; it buys nothing for a scrum, and any number quoted for it has
-// to say which of the two was measured.
+// A player is sent what is NEAR them (`INTEREST_RADIUS_M`; 0 = tell everybody about everything).
+// This buys scale for a world that is SPREAD OUT, not for a crowd in one place: a hundred players in
+// a square is still a hundred squared. See docs/history/2026-09-04-interest-management.md
 struct BroadcastFrames
 {
     struct Frame
@@ -593,38 +558,15 @@ struct LastPosition
 // It is the same computation as the validator's fallback, applied BEFORE sending the REQ so the
 // network is not saturated. The sender here is the owning zone → this is a plausibility step, not an
 // authority one.
-/// ⚠️ ESTO JUZGABA LA CONEXION Y NO LA VELOCIDAD, y es el fallo mas injusto que tenia el sistema.
-///
-/// Era `maxDist = maxSpeed * dt + 1 m`, con `dt` medido entre las LLEGADAS de dos datagramas. Mientras
-/// los paquetes llegan repartidos, bien. En cuanto se agolpan —y se agolpan en cuanto la maquina o la
-/// red se ocupan— dos que llegan con un milisegundo de diferencia reciben `maxSpeed * 0.001 + 1 m` de
-/// margen para un paso que el jugador dio en cincuenta milisegundos. Rechazado por un salto que no ha
-/// dado. Medido en este repo: 0 de 20 pasos legitimos rechazados en maquina ociosa, 8 de 20 bajo la
-/// suite entera. El mismo jugador y el mismo movimiento, distinto veredicto segun lo ocupado que
-/// estuviera el SERVIDOR.
-///
-/// Ahora el margen se ACUMULA con el tiempo real en vez de calcularse por paquete: un cubo que se
-/// llena a `maxSpeed` metros por segundo y del que cada paso aceptado gasta su distancia. Una racha de
-/// cuatro paquetes pegados gasta del margen que se lleno durante los doscientos milisegundos de
-/// silencio anterior, que es exactamente el tiempo que el jugador estuvo andando.
-///
-/// El cubo tiene TOPE, y ese tope es lo que impide que esto sea una barra libre: quien se queda quieto
-/// diez segundos no acumula diez segundos de teletransporte. Media segundo de margen es lo mismo que
-/// concedia el calculo viejo ante un hueco de medio segundo, asi que no se abre la mano — se reparte
-/// mejor.
+/// The margin is a BUCKET in metres that fills at `maxSpeed` m/s of real time; each accepted step
+/// spends its distance. Judging per packet (`maxSpeed * dt` between ARRIVALS) would punish packets that
+/// bunch up on a busy server or network. The bucket is CAPPED (half a second), so standing still does
+/// not bank teleport distance. See docs/history/2026-09-07-s1-judged-the-connection.md
 static bool s1Plausible(const DGS::EntityTransfer& e, float csX, float csY, float csZ,
                         LastPosition& last, float dt)
 {
-    // ⚠️ AQUI HABIA DOS PUERTAS DE ATRAS, y las dos eran `return true`.
-    //
-    //   · `dt <= 0` — cuatro datagramas leidos en el mismo milisegundo dan dt = 0, y saltaban el
-    //     filtro entero. Como la referencia avanza con cada uno aceptado, sesenta pasos seguidos
-    //     mueven al jugador trescientos metros en un milisegundo. No hay que entender el protocolo:
-    //     basta con no dormir entre envios.
-    //   · `dt > 2 s` — esperar tres segundos y teletransportarse a donde sea.
-    //
-    // Las dos desaparecen con el cubo: si no ha pasado tiempo, no se ha acumulado margen, y punto. Y
-    // esperar mucho tampoco sirve porque el cubo tiene tope. Un filtro con escapes no es un filtro.
+    // No early `return true` for `dt <= 0` or a long gap: no elapsed time means no margin, and a long
+    // wait cannot exceed the bucket's cap.
     static const float burstS = [] {
         const char* v = std::getenv("S1_BURST_S");
         const float f = v ? (float)std::atof(v) : 0.5f;
@@ -647,14 +589,9 @@ static bool s1Plausible(const DGS::EntityTransfer& e, float csX, float csY, floa
 
 int main()
 {
-    // ⚠️ A NODE MUST NOT DIE BECAUSE A PEER HUNG UP. Writing to a socket whose other end has closed
-    // raises SIGPIPE, and its default action is to KILL the process. No node installed this, and the
-    // whole suite stayed green anyway: every test calls `signal(SIGPIPE, SIG_IGN)` before `fork()`, and
-    // a child INHERITS an ignored disposition — so under CTest the nodes survived, and started from a
-    // shell, systemd, Docker or `dgs run` they died the first time a peer disconnected.
-    // Measured with the same binary and the same environment: parent ignoring SIGPIPE -> ran the full
-    // 6 s; ordinary parent -> exit 141 (128 + SIGPIPE) within seconds of the head closing.
-    // A closed peer is an ordinary event: `send` returns EPIPE and the reconnect paths handle it.
+    // A peer hanging up must not kill the node: SIGPIPE's default action is to terminate. With it
+    // ignored, `send` returns EPIPE and the reconnect paths handle it.
+    // See docs/history/2026-09-03-sigpipe-kills-nodes.md
     std::signal(SIGPIPE, SIG_IGN);
 
     // GET /metrics (metrics.h), off unless METRICS_PORT is set.
@@ -715,12 +652,9 @@ int main()
     }
     std::cout << "[ZoneNode] UDP listening on :" << udpPort << std::endl;
 
-    // NON-BLOCKING UDP. ⚠️ It used to be SO_RCVTIMEO 10 ms, "so the tick never blocks" — but a receive
-    // that WAITS for the next datagram turns "drain what is queued" into "follow the traffic in real
-    // time": with players sending continuously the queue is never empty for 10 ms, so each tick's drain
-    // kept waiting for the next datagram up to ZONE_UDP_DRAIN_MAX of them. Found with the per-phase
-    // histograms (stress_cluster.py): the UDP phase at p99 33 ms with 64 players, the tick 20 % over
-    // budget. The tick's own sleep is what paces the loop; ingest only takes what is already there.
+    // NON-BLOCKING UDP: ingest only takes what is already queued (bounded by time); the tick's own sleep
+    // paces the loop. A receive timeout would make the drain chase live traffic.
+    // See docs/history/2026-11-29-zone-udp-nonblocking.md
     {
         const int ufd = udp_zone_node.getSocketFD();
         fcntl(ufd, F_SETFL, fcntl(ufd, F_GETFL, 0) | O_NONBLOCK);
@@ -748,18 +682,9 @@ int main()
     // The world clock, followed in the background (never blocks the tick; see world_clock.h).
     z_world.start(DGS::envOr("WORLD_HOST", "world"), std::atoi(DGS::envOr("WORLD_PORT", "24431")), "ZoneNode");
 
-    // ⚠️ RECONNECTING TO THE HEAD MUST NOT STOP THE TICK. Both in-tick reconnect paths used to call
-    // `connectToHead()` above — an UNBOUNDED loop of `connect` + `sleep(3)` — so the moment the head went
-    // away the zone stopped simulating and stopped broadcasting to its players until the head came
-    // back. "A node must keep ticking whether or not its dependencies are up" is the rule this node
-    // already follows for the validator and the database; the head was the exception.
-    //
-    // It stayed hidden because a head that is gone but whose PORT is still open (a hung head, or the
-    // test's fake that stops reading) completes the TCP handshake from the kernel backlog, so `connect`
-    // "succeeded" at once. TLS made it visible: the TLS handshake needs the head inside `accept()`, so
-    // each attempt took the full 3 s default deadline, and `handoff_e2e` C saw the zone broadcast 0
-    // entities while the head was down. Now: one bounded attempt (`HEAD_CONNECT_MS`) per
-    // `HEAD_RETRY_MS`, backing off to 30 s, and the tick carries on in between.
+    // Reconnecting to the head must not stop the tick: one bounded attempt (`HEAD_CONNECT_MS`) per
+    // `HEAD_RETRY_MS`, on a background thread, backing off to 30 s; the tick carries on in between.
+    // See docs/history/2026-11-28-head-reconnect-stops-tick.md
     const int      HEAD_CONNECT_MS   = std::atoi(DGS::envOr("HEAD_CONNECT_MS", "300"));
     const uint64_t HEAD_RETRY_MS     = (uint64_t)std::atoi(DGS::envOr("HEAD_RETRY_MS", "1000"));
     const uint64_t HEAD_RETRY_MAX_MS = 30000;
@@ -794,11 +719,8 @@ int main()
     int         validPort = std::atoi(DGS::envOr("VALIDATOR_TCP_PORT", "24428"));
     DGS::TCPSocket tcp_validator;
 
-    // BOUNDED AND SPACED retry. It used to reconnect on EVERY timeout with an unbounded `connect`, and
-    // that froze the whole node: see the long note on `TCPSocket::connect`. Measured here: with the
-    // arbiter accepting but never answering, the zone made 11 reconnections in 9 s, filled the
-    // validator's accept queue, and the TWELFTH blocked for ~2 min. During that window the head received
-    // NOT ONE metric nor status report — it went blind precisely when something was wrong.
+    // BOUNDED AND SPACED retry: an unbounded reconnect on every timeout can fill the validator's accept
+    // queue and block the node. See docs/history/2026-09-03-validator-circuit-breaker.md
     uint64_t lastValidatorTryMs = 0;
     const uint64_t VALIDATOR_RETRY_MS =
         (uint64_t)std::atoi(DGS::envOr("VALIDATOR_RETRY_MS", "2000"));
@@ -917,22 +839,11 @@ int main()
         return true;
     };
 
-    // ⚠️ THE TICK WAS NOT A TICK, IT WAS A QUEUE OF BLOCKING WAITS. Measured with `tools/load_zone`:
-    // the zone delivered 4.6 complete snapshots a second where the design says 10, at EVERY population
-    // — one idle player included — and its own `performance` metric reported 211 us of work, so nothing
-    // in its telemetry could ever show it. The waits stacked up per tick: 100 ms of `usleep`, plus a
-    // 100 ms receive timeout on the HEAD socket, plus 5 + 5 for the validator and the social node, plus
-    // 10 for the last (empty) UDP read = ~220 ms. Isolated by making the fake head chatter every 20 ms,
-    // which removes only that 100 ms wait: the rate went 4.6 -> 8.7 Hz and player latency 142 -> 37 ms.
-    //
-    // So: ONE `poll` decides which sockets have something, and only those are read. An empty socket now
-    // costs nothing instead of its full timeout. `poll` before a blocking read also keeps `recvAll`
-    // safe — a readable socket delivers, whereas making these sockets non-blocking would let a partial
-    // read return EAGAIN mid-message and desynchronise the stream for good.
-    // ⚠️ AND IT ASKS TLS TOO. A TLS record can carry several messages, so OpenSSL may be holding
-    // decrypted bytes the kernel no longer reports as readable — `poll` says "nothing" and the node
-    // sits on data it already has. It is the classic way a TLS port goes quiet under load, and it
-    // would have looked exactly like the blocking-tick bug this gate was written to fix.
+    // ONE `poll` decides which sockets have something, and only those are read: an empty socket costs
+    // nothing instead of its timeout. `poll` before a blocking read keeps `recvAll` safe (non-blocking
+    // sockets could return EAGAIN mid-message and desynchronise the stream).
+    // It also asks TLS: OpenSSL may hold decrypted bytes the kernel no longer reports as readable.
+    // See docs/history/2026-09-04-tick-blocking-waits.md
     auto readable = [](DGS::TCPSocket& s, int fd, int timeoutMs) -> bool {
         if (fd < 0) return false;
         if (s.pending(fd)) return true;                     // already decrypted and waiting
@@ -945,16 +856,12 @@ int main()
         return s.tlsEnabled() ? s.pending(fd) : true;
     };
 
-    // The region this zone serves, and the size of a chunk. Read ONCE: they came from the environment
-    // and were re-read on every tick — nine `getenv` + `atoi` per tick for values that cannot change
-    // inside a process. Hoisting them is also what lets the restore below know what to ask for, which
-    // is the whole point: a zone has to know its own region before anyone can hand it back.
+    // The region this zone serves, and the size of a chunk. Read ONCE (they cannot change inside a
+    // process); the restore below needs them to know what to ask for.
     //
-    // ⚠️ THE DEFAULT USED TO BE 0..100 IN EVERY AXIS, and with `CHUNK_SIZE_*` also defaulting to 1.0
-    // that is a box of ONE HUNDRED METRES. A game that spawns its players anywhere else got an empty
-    // ZoneResponse and no zone at all, silently. The default is now "the whole world", so the
-    // orchestrator's model — start with one zone covering everything and let SPLIT subdivide it under
-    // load — works without anyone having to guess where the spawn points are.
+    // The default is "the whole world", so the orchestrator's model — start with one zone covering
+    // everything and let SPLIT subdivide it under load — works without guessing spawn points.
+    // See docs/history/2026-09-07-zone-default-region.md
     //
     // Why ±1e6 chunks and not INT32_MIN..INT32_MAX: three places do arithmetic on these bounds that
     // would overflow at the extremes — `isNearBorder` computes `xMax - threshold`, the drain computes
@@ -974,31 +881,15 @@ int main()
     const float   csZ  = (float)std::atof(DGS::envOr("CHUNK_SIZE_Z", "1.0"));
 
     // ── RESTORE FROM PERSISTENCE ────────────────────────────────────────────────────────────────
-    // A zone used to start EMPTY, always. Everything the cluster had ever written to Mongo was
-    // unreachable — the persistence node only wrote, and nothing could read one entity back, let alone
-    // a region. So a restart lost the world: not because the data was gone, but because nothing asked.
-    //
-    // This asks. One PKT_PERSIST_RANGE for exactly the chunks this zone serves, and the answer is a
-    // stream of entities ended by a PKT_NONE. It is BEST EFFORT on purpose: a zone must come up with no
-    // persistence node at all (that is how every test that does not care about it runs, and how a
-    // cluster survives losing its database), so a failure here is a log line, not a refusal to start.
-    //
-    // Restored entities take an ORDINARY LEASE. They are not privileged: a player who does not come
-    // back is purged by the same GC as anyone else once the lease runs out. The restore repopulates the
-    // world, it does not pin it.
+    // One PKT_PERSIST_RANGE for exactly the chunks this zone serves; the answer is a stream of entities
+    // ended by a PKT_NONE. BEST EFFORT: a zone must come up with no persistence node at all, so a failure
+    // here is a log line, not a refusal to start. Restored entities take an ORDINARY LEASE: the restore
+    // repopulates the world, it does not pin it. See docs/history/2026-09-04-zone-restore-and-write-through.md
     // ── THE PERSISTENCE LINK ────────────────────────────────────────────────────────────────────
-    // ⚠️ NOTHING HERE MAY RUN ON THE TICK THREAD. Not the connect, and above all not the name
-    // resolution that precedes it: `connect`'s deadline covers the TCP handshake and nothing else, and
-    // a `PERSISTENCE_HOST` that does not resolve cost **11.2 seconds** on this machine. Measured twice,
-    // because I made the same mistake twice:
-    //   · restoring inline before the main loop delayed the zone's FIRST TICK by those 11 s, which
-    //     turned four unrelated end-to-end tests red by starving its metrics;
-    //   · then the write-through's periodic reconnect did it again from INSIDE the loop, freezing the
-    //     tick for 11 s every retry — `zone_policy_e2e` caught it as "the tick freezes", which is
-    //     precisely the failure that test exists to catch, and `viewer_e2e` as a lease that would not
-    //     expire. With `ZONE_PERSIST_MS=0` both went green, which is what identified it.
-    // So every connect happens on a worker thread and the loop only ever touches a socket that is
-    // already connected. A zone must start, and keep ticking, whether or not there is a database.
+    // NOTHING HERE MAY RUN ON THE TICK THREAD — not the connect, and above all not the name resolution
+    // before it. Every connect happens on a worker; the loop only touches an already-connected socket.
+    // A zone must start, and keep ticking, whether or not there is a database.
+    // See docs/history/2026-09-04-blocking-connect-dns.md
     const char* persHost = DGS::envOr("PERSISTENCE_HOST", "persistence");
     const int   persPort = std::atoi(DGS::envOr("PERSISTENCE_PORT", "24429"));
     const bool  restoreEnabled = !(std::string(DGS::envOr("ZONE_RESTORE", "")) == "0");
@@ -1150,18 +1041,8 @@ int main()
 
         // Receive UDP from clients — DRAIN the socket, do not take one datagram per tick.
         //
-        // ⚠️ THIS USED TO READ EXACTLY ONE DATAGRAM PER TICK, and the tick is 100 ms. That is a ceiling
-        // of TEN datagrams a second for the WHOLE zone, shared by every player in it: a single client
-        // at 20 Hz already overruns it, and everything past the ceiling piles up in the socket buffer
-        // and arrives late until it is dropped. Found from the other end — the viewer showed an entity
-        // frozen in place while the client was plainly moving, because the zone was still chewing
-        // through datagrams from seconds earlier.
-        //
-        // ⚠️ AND THE `continue`s INSIDE MEANT "SKIP THE WHOLE TICK". They sat in a bare block inside the
-        // main loop, so a banned player or one datagram rejected by S1 cost that tick its simulation
-        // step, its broadcast, its ghost deltas, its validation timeouts and its metrics — for
-        // everybody. A cheater sending junk could hold the zone's other players still. Inside this loop
-        // they mean what they always read as: skip THIS datagram, take the next.
+        // A `continue` inside this loop skips THIS datagram only, never the rest of the tick.
+        // See docs/history/2026-09-03-udp-one-datagram-per-tick.md
         //
         // Bounded on purpose: a flood must not let ingest starve the rest of the tick.
         const int UDP_DRAIN_MAX =
@@ -1177,15 +1058,12 @@ int main()
             g_bytesRx += (uint64_t)udpBytes;
 
             // ── WHO IS TALKING ───────────────────────────────────────────────────────────────────
-            // ⚠️ A CLIENT COULD SPEAK FOR ANYBODY. Every uplink carried a uuid the client chose, and the
-            // zone believed it: send another player's uuid and you moved THEM, chatted as them, acted as
-            // them. With per-session keys (DGS_UDP_MASTER) the datagram itself says who sealed it — the
-            // session id, bound into the AEAD tag, and only the holder of that session's key (issued by
-            // the login, session id == the player's uuid) can produce it. So with sessions on, an uplink
-            // may only speak for ITS session's uuid (and for the vehicles that uuid drives); the GROUP
-            // key, which every client holds to read the broadcast, proves nothing and is refused for
-            // anything a player says. Without DGS_UDP_MASTER the zone cannot tell players apart and says
-            // so once at start-up (dev clusters only).
+            // With per-session keys (DGS_UDP_MASTER) the datagram says who sealed it: the session id (== the
+            // player's uuid, issued by the login) is bound into the AEAD tag. An uplink may only speak for ITS
+            // session's uuid (and the vehicles that uuid drives); the GROUP key, which every client holds to read
+            // the broadcast, proves nothing and is refused for anything a player says. Without DGS_UDP_MASTER the
+            // zone cannot tell players apart and says so once at start-up (dev clusters only).
+            // See docs/history/2026-11-29-udp-identity.md
             static const bool enforceSessions = DGS::udpSessionsEnforced();
             static const bool saidOnce = [] {
                 if (!DGS::udpSessionsEnforced())
@@ -1218,11 +1096,9 @@ int main()
             // put something into the world. And it is a LEASE, refreshed by re-sending: a viewer that
             // closes its window stops being fed instead of collecting 10 datagrams a second for ever.
             //
-            // ⚠️ IT USED TO BE ONE UNAUTHENTICATED BYTE. Anyone who could reach this UDP port got the
-            // position of every entity in the zone ten times a second — the exact feed a wallhack
-            // needs, handed over on request, and with no way to tell afterwards that it had happened.
-            // Now it carries a token and the zone FAILS CLOSED: with `DGS_OBSERVE_TOKEN` unset there
-            // are no observers at all, so forgetting to configure it cannot leave the feed open.
+            // It carries a token and the zone FAILS CLOSED: with `DGS_OBSERVE_TOKEN` unset there are no
+            // observers at all, so forgetting to configure it cannot leave the feed open.
+            // See docs/history/2026-09-04-observer-unauthenticated.md
             //
             // What this does NOT do, and it must be said: the token travels in clear in a datagram.
             // It closes "anyone who can reach the port", not "anyone who can read the wire" — on an
@@ -1230,12 +1106,8 @@ int main()
             // network for the observer plane; this is the floor, not the ceiling.
             if (udpBytes >= 1 && udpBuf[0] == DGS::PKT_OBSERVE)
             {
-                // ⚠️ HASTA AHORA ESTO FALLABA EN SILENCIO PARA EL QUE MIRABA: un token vacio, distinto
-                // o el tope de observadores solo imprimian en el stdout de la ZONA, y el viewer seguia
-                // contando "observing N" por los hellos que EL habia mandado. Cada desenlace contesta
-                // ahora un PKT_OBSERVE_ACK por el mismo plano sellado que el feed: el viewer no puede
-                // confundir un rechazo con "no hay nada que ver". El que subscribe se entera al instante,
-                // sin esperar a que algo se mueva.
+                // Every outcome (accepted, bad token, observer cap) answers a PKT_OBSERVE_ACK over the same sealed
+                // plane as the feed, so the viewer can tell a refusal from "nothing to see".
                 auto observeAck = [&](uint8_t accepted, uint32_t leaseMs, const std::string& reason) {
                     DGS::Packet ack; ack.packObserveAck(accepted, leaseMs, reason);
                     std::vector<uint8_t> wire;
@@ -1289,11 +1161,9 @@ int main()
                 observeAck(1, OBSERVER_LEASE_MS, "");
             }
             // ── LOCAL CHAT (§3.7 `CHAT_LOCAL`) ──────────────────────────────────────────────────
-            // ⚠️ THIS CHANNEL WAS IMPLEMENTED BY NOBODY. The social node returns early for it with the
-            // comment "the owning zone emits it", and the zone had zero mentions of chat: a message on
-            // the local channel went nowhere at all. It belongs here because "local" means WHO IS NEAR
-            // YOU, and the zone is the only process that knows — it is already deciding exactly that,
-            // every tick, for the entity broadcast.
+            // It belongs here because "local" means WHO IS NEAR YOU, and the zone is the only process that knows
+            // (it decides exactly that every tick for the broadcast).
+            // See docs/history/2026-09-07-local-chat-unimplemented.md
             //
             // So it travels the plane it belongs to: the client's UDP link, sealed like everything else
             // on it, filtered by the same interest radius, and never touching the social node or the
@@ -1357,23 +1227,17 @@ int main()
                 std::cout << "[ZoneNode] local chat uuid=" << cm.uuid << " heard by " << heard
                           << std::endl;
             }
-            // A client's position update. Recognised by its TYPE BYTE, not by its size: the size rule
-            // could not survive `dataSize` being honoured, and it was never sound anyway — a truncated
-            // datagram simply stopped matching and was dropped in silence (see `net_degraded`).
+            // A client's position update. Recognised by its TYPE BYTE, not by its size (an entity's
+            // size varies with `dataSize`). See docs/history/2026-09-04-validator-exact-size-drop.md
             else if (udpBuf[0] == DGS::PKT_ACTION)
             {
-                // ⚠️ AQUI EMPIEZA LO QUE EL JUGADOR PIDE, y hasta hoy no habia por donde pedir nada.
-                // El validador distingue `kind=0` (movimiento, falla abierto suavizado) de `kind=1`
-                // (accion, falla CERRADO) desde hace tiempo, y `action_e2e` lo cubre — pero la zona
-                // ponia `kind = 0` a pelo en todas sus peticiones, asi que la ruta segura no la
-                // alcanzaba ningun juego. Esto la conecta.
+                // Player requests go to the validator as `kind = 1` (action, fails CLOSED), not `kind = 0`
+                // (movement, fails open). See docs/history/2026-09-07-player-actions-path.md
                 DGS::ActionRequest a{};
                 DGS::Packet ap;
                 ap.setBuffer(udpBuf, (size_t)udpBytes);
-                // ⚠️ UNA ACCION DESCARTADA NO PUEDE SER MUDA. Todas las salidas de aqui eran un
-                // `continue` sin una linea, asi que "el objeto no aparece" no distinguia entre no
-                // haber llegado, no entenderse, no estar permitida y no poder preguntar al validador.
-                // Me costo una tarde de sondas averiguar cual de las cuatro era.
+                // A discarded action is never silent: each exit logs why (not arrived, not understood, not allowed,
+                // validator unreachable).
                 if (!ap.tryUnpackActionRequest(a))
                 {
                     std::cout << "[ZoneNode] ACCION RECHAZADA: datagrama ilegible (" << udpBytes
@@ -1381,10 +1245,8 @@ int main()
                     statRejected++; continue;
                 }
 
-                // ⚠️ APUNTAR DE DONDE VIENE, o no hay a quien contestarle. La direccion de un cliente
-                // solo se registraba al recibir su ENTIDAD, y una peticion no es una entidad: quien
-                // pedia algo sin haberse movido antes no existia para el mapa de clientes, asi que el
-                // veredicto no tenia destino. Medido: el rechazo no llegaba nunca.
+                // Record where the request came from: a request is not an entity, and without this a player who has
+                // not moved yet has no address for the verdict.
                 if (!speaksFor(a.actor))
                 {
                     std::cout << "[ZoneNode] ACCION RECHAZADA: actor " << a.actor << " no es quien la sella (sesion "
@@ -1663,18 +1525,13 @@ int main()
                     statRejected++;
                     continue;
                 }
-                // ⚠️ "QUIEN ENTRA, QUE SE SEPA". Un jugador nuevo en ESTA zona se veia en ningun lado:
-                // el panel del cliente y el viewer pedian que la difusion lo trajera, pero si el
-                // transform nunca llegaba por el enlace UDP (clave equivocada, familia de socket,
-                // cliente apuntando a otro head) la zona guardaba silencio y el "entidades 0" parecia un
-                // fallo del viewer cuando era que nadie habia llegado. Solo la primera vez que aparece.
+                // Log a player's FIRST appearance in this zone, so "entities 0" in a viewer can be told apart from
+                // "nobody arrived". See docs/history/2026-09-22-silent-new-player.md
                 // ── DRIVING A WORLD OBJECT ────────────────────────────────────────────────────────────
-                // ⚠️ AN UPDATE FOR A WORLD OBJECT'S UUID USED TO BE TAKEN AS THE SENDER'S OWN PLAYER:
-                // registered under that sender, turned into ENT_PLAYER, the STATE_WORLD_OWNED bit
-                // stripped — so any client that knew a crate's (or a truck's) uuid could take it over.
-                // Now such an update is accepted ONLY from the endpoint of the player who holds its
-                // controls (ACTION_CONTROL, for the object's group), judged against the VEHICLE speed
-                // cap, and it keeps being a world object. From anyone else it is rejected.
+                // An update for a world object's uuid is accepted ONLY from the endpoint of the player who holds its
+                // controls (ACTION_CONTROL, for the object's group), judged against the VEHICLE speed cap, and it
+                // stays a world object. From anyone else it is rejected.
+                // See docs/history/2026-11-29-world-object-takeover.md
                 {
                     DGS::EntityTransfer* obj = nullptr;
                     for (auto& ent : entities)
@@ -1729,13 +1586,9 @@ int main()
                     statRejected++;
                     continue;
                 }
-                // ⚠️ AN UPDATE FROM OUTSIDE THIS ZONE FOR A PLAYER IT DOES NOT HAVE IS NOT ADOPTED. A client
-                // keeps reporting to the zone it is leaving for a moment after crossing (that report is
-                // what triggers the handoff). Once this zone handed the player off and let go (ack), the
-                // NEXT report re-created it here — out of bounds — so it was handed off again, and again:
-                // measured by stress_cluster.py, ~6 handoffs per border crossing (3 998 for 666). A zone
-                // hands off the players it HAS; one outside its box that it does not have belongs to
-                // whoever owns that chunk, and is not this zone's to take.
+                // An update from outside this zone's box for a player it does not have is NOT adopted: that player
+                // belongs to whoever owns the chunk (the client keeps reporting here for a moment after crossing).
+                // See docs/history/2026-11-29-readoption-handoff-loop.md
                 {
                     const bool outside = e.chunkX < xMin || e.chunkX > xMax || e.chunkY < yMin ||
                                          e.chunkY > yMax || e.chunkZ < zMin || e.chunkZ > zMax;
@@ -1752,24 +1605,10 @@ int main()
                     std::cout << "[ZoneNode] player 0x" << std::hex << e.uuid << std::dec
                               << " registered (" << clientAddr << ":" << clientPort << ")" << std::endl;
 
-                // ⚠️ LO QUE UN CLIENTE DECLARA SOBRE SI MISMO NO VALE NADA, Y HASTA AQUI VALIA TODO.
-                // Este datagrama viene por el enlace UDP de un JUGADOR (los traspasos entre zonas van
-                // por TCP), y llegaba entero: tipo de entidad, bits de estado y stats, tal cual, a
-                // creer. Tres cosas se creian que no se pueden creer:
-                //
-                //   · `stats.speed` — que es EL NUMERO CON EL QUE SE LE JUZGA. S1 comprueba
-                //     `maxDist = maxSpeed * dt + 1 m` contra el ultimo valor recibido, o sea que el
-                //     anti-trampas le preguntaba al sospechoso cual era el limite de velocidad. Un
-                //     cliente con `maxSpeed = 1e9` no era rechazado jamas.
-                //   · `type` — un jugador podia declararse ENT_ITEM y dejar de ser tratado como quien
-                //     se mueve.
-                //   · `state` — y con el `STATE_WORLD_OWNED`, el bit que EXIME del recolector de
-                //     leases. Un cliente podia sembrar el mundo de objetos que no caducan nunca.
-                //
-                // Quien entro por aqui ES un jugador, y el techo de velocidad es del SERVIDOR. Lo que
-                // el juego tenga de suyo —vida, dano, lo que sea, que cambia de un juego a otro y no
-                // tiene por que parecerse a `Stats`— viaja en `data`, que es opaco a proposito y que
-                // este nodo no interpreta.
+                // What a client declares about itself is not trusted: whatever arrives on a player's UDP link IS a
+                // player (`type`), the speed cap S1 judges with is the SERVER's (`stats.speed`), and it cannot set
+                // `STATE_WORLD_OWNED` (which exempts from lease GC). Game-specific values travel in the opaque `data`.
+                // See docs/history/2026-09-07-client-declared-stats.md
                 e.type  = DGS::ENT_PLAYER;
                 e.state = (DGS::EntityState)(e.state & ~DGS::STATE_WORLD_OWNED);
                 e.stats.speed[0] = e.stats.speed[1] = e.stats.speed[2] = CLIENT_MAX_SPEED_MPS;
@@ -1831,10 +1670,8 @@ int main()
 
                 // ALWAYS update the baseline (fail-open included) with the last accepted state.
                 //
-                // ⚠️ SIN CONSERVAR EL PRESUPUESTO, ESTA LINEA DESHACIA EL ARREGLO DE S1. Asignar la
-                // struct entera pone `budgetM` a su valor por defecto, o sea a CERO, en cada paquete
-                // aceptado — y el cubo que se llena con el tiempo real se vaciaba antes de servir para
-                // nada. Medido: el mismo 12 contra 6 que antes del arreglo, con el arreglo puesto.
+                // Keep `budgetM` when assigning the struct: resetting it to zero on every accepted packet would
+                // empty the S1 bucket before it could serve. See docs/history/2026-09-07-s1-judged-the-connection.md
                 {
                     const float keepBudget = lastPosition.count(e.uuid) ? lastPosition[e.uuid].budgetM : 0.0f;
                     lastPosition[e.uuid] = {
@@ -1856,24 +1693,10 @@ int main()
                     {
                         if (existing.uuid == e.uuid)
                         {
-                            // ⚠️ `existing = e` USED TO WIPE THE ENTITY'S PAYLOAD TWENTY TIMES A SECOND.
-                            // Every update replaced the whole struct, and an ordinary movement update
-                            // carries `dataSize = 0` — that is the entire point of `dataSize`, the 67x
-                            // saving this system's capacity rests on: a player who is only moving does
-                            // not re-send four kilobytes of inventory. So the blob survived exactly one
-                            // tick. Measured: a client sent a 64-byte inventory, the zone broadcast
-                            // `dataSize = 64`, and one second of ordinary transforms later it broadcast
-                            // **0**.
-                            //
-                            // `dataSize == 0` means "I have nothing new to say about my payload", not
-                            // "my payload is empty". Everything else in the update still replaces what
-                            // was there — position, stats, state — because that IS what those packets
-                            // are for.
-                            //
-                            // ⚠️ AND THERE IS NO WAY TO CLEAR A PAYLOAD. With this reading a client
-                            // cannot send an empty one on purpose; it would need a signal of its own.
-                            // Nothing needs that today, and inventing one nobody uses would be worse
-                            // than writing down that it is missing.
+                            // `dataSize == 0` means "I have nothing new to say about my payload", not "my payload is empty":
+                            // an ordinary movement update does not re-send the blob. Everything else (position, stats, state)
+                            // replaces what was there. ⚠️ There is no way to CLEAR a payload on purpose; nothing needs it yet.
+                            // See docs/history/2026-09-07-payload-wiped.md
                             const uint16_t keepSize = e.dataSize == 0 ? existing.dataSize : 0;
                             uint8_t keep[DGS::MAX_ENTITY_DATA];
                             if (keepSize) std::memcpy(keep, existing.data, keepSize);
@@ -1900,11 +1723,8 @@ int main()
 
         phase(mPhUdp);
         // Receive the Validator's ACK (request-ack P2)
-        // ⚠️ SAME BUG AS THE HEAD LINK: ONE VERDICT READ PER TICK. The zone asks the validator up to
-        // ~33 times a second per player and read 60 answers a second in total, so with 32 players the
-        // verdicts piled up in the socket, expired as "validation UNANSWERED" (1 302 in 8 s, measured by
-        // stress_cluster.py), tripped the circuit breaker, and the tick sat at p99 33 ms. Drained now,
-        // bounded by time like the head's.
+        // DRAINED each tick, bounded by time like the head's: one verdict per tick lets answers pile up and
+        // expire as UNANSWERED. See docs/history/2026-11-29-one-message-per-tick.md
         const auto valDrainUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
         for (int valMsgs = 0; validated && valMsgs < 1024; ++valMsgs)
         {
@@ -1933,11 +1753,8 @@ int main()
                         const DGS::EntityTransfer appliedEntity = it->second.entity;
                         pendingValid.erase(it);
 
-                        // ⚠️ CONTESTARLE. Una peticion sin respuesta no es una peticion: el cliente
-                        // pedia colocar o tirar algo, lo ponia ya en su pantalla —prediccion optimista,
-                        // que es lo correcto para que se sienta inmediato— y NUNCA se enteraba de si
-                        // habia ocurrido. Si el servidor decia que no, el objeto se quedaba en su
-                        // mundo y en el de nadie mas. Dos mundos distintos y ni un mensaje.
+                        // Answer the client: it already shows the result optimistically, and must learn whether it happened
+                        // or its world diverges from everyone else's.
                         if (it2Apply)
                         {
                             auto cli = clientMap.find(it2Actor);
@@ -2041,13 +1858,8 @@ int main()
                                 }
                             }
                             // Good verdict → close the breaker.
-                            // ⚠️ AND RESET THE TRIP COUNTER. Without this `cbOpenCount` only ever grew:
-                            // 3 timeouts across the whole life of the process were enough to exhaust it
-                            // FOREVER, and from then on the branch that OPENS the circuit never ran
-                            // again — the node fell straight through to fail-open and reconnected in a
-                            // loop. Measured: 11 unanswered validations in a row and the head still saw
-                            // `state = 1` (ok). The counter must measure CONSECUTIVE failures, not ones
-                            // accumulated since start-up.
+                            // AND RESET THE TRIP COUNTER: it counts CONSECUTIVE failures, not ones accumulated since start-up.
+                            // See docs/history/2026-09-03-validator-circuit-breaker.md
                             cbState = 0; cbOpenUntil = 0; cbOpenCount = 0;
                         }
                     }
@@ -2055,22 +1867,12 @@ int main()
             }
         }
 
-        // HALF-OPEN: probe the arbiter again every so often, and NOT only when we gave up on it.
+        // HALF-OPEN: probe the arbiter again every so often, so a validator that recovers is used again.
         //
-        // Without this `validated` stayed false FOREVER: nothing else in the node ever set it back to
-        // true, so a validator that recovered was never used again and the head saw `state = 0` for the
-        // rest of the process's life. A breaker that cannot close again is not a breaker, it's a fuse.
-        //
-        // ⚠️ AND `!validated` WAS NOT THE ONLY WAY TO GET STUCK. A `connect` that lands in a listening
-        // socket's ACCEPT QUEUE succeeds even though nobody ever accepts it: from this side the socket
-        // looks perfectly healthy, `validated` stays true, and every `send` on it fails silently. The
-        // zone then sat with the breaker OPEN reporting `state = 2` — honestly, but for ever: no
-        // verdict could arrive to close it, no timeout could accumulate because no request ever left,
-        // and the probe above never ran because `validated` was true. Measured: `reqSent` frozen at 67
-        // and `state = 2` at t = 20, 25 and 30 s, in 2 runs out of 3.
-        //
-        // So a breaker that has been open past its window is also a reason to re-dial. "Connected" is
-        // not the same as "working", and only re-dialling can tell them apart.
+        // A breaker open past its window is ALSO a reason to re-dial: a `connect` that lands in an accept
+        // queue nobody serves looks healthy from here while every `send` fails. "Connected" is not
+        // "working", and only re-dialling tells them apart.
+        // See docs/history/2026-09-03-validator-circuit-breaker.md
         const bool stuckOpen = validated && cbState == 1 && nowMs() >= cbOpenUntil;
         if ((!validated || stuckOpen) && nowMs() - lastValidatorTryMs >= validatorRetryMs)
         {
@@ -2134,11 +1936,8 @@ int main()
                     else
                     {
                         statTimeout++;
-                        // Reconnect ONLY once the spacing has elapsed. Without this guard it reconnected
-                        // on every single timeout; and the `sleep(3)` that used to live here was another
-                        // tick freezer: three seconds with no metrics, no heartbeat and no broadcast to
-                        // clients. The loop already sleeps 100 ms per turn, so the spacing needs to block
-                        // nobody.
+                        // Reconnect ONLY once the spacing has elapsed, never on every timeout and never sleeping on the
+                        // tick (no metrics, heartbeat or broadcast while asleep).
                         if (nowMs() - lastValidatorTryMs >= validatorRetryMs)
                             validated = connectToValidator();
                     }
@@ -2151,12 +1950,8 @@ int main()
                     if (cbOpenCount >= CB_MAX_OPEN) { cbState = 0; validated = false; }   // fail-closed → fail-open by exhaustion
                     else
                     {
-                        // ⚠️ THIS LINE WAS MISSING, AND WITHOUT IT THE CIRCUIT BREAKER WAS DEAD CODE.
-                        // `cbState` was declared, read in `circuitBreakerOk()` and set to 0 in two
-                        // places — but NEVER to 1. Consequence: `circuitBreakerOk()` could never return
-                        // false, `ValidatorStatus::state` could never be 2, and the head never learned
-                        // that the arbiter had stopped answering. Measured before the fix: with the
-                        // validator accepting and staying silent for 9 s, the zone kept reporting "ok".
+                        // Open the breaker: this is what makes `circuitBreakerOk()` false and lets the head see
+                        // `ValidatorStatus::state = 2`. See docs/history/2026-09-03-validator-circuit-breaker.md
                         cbState     = 1;
                         cbOpenUntil = now + CB_OPEN_MS;
                     }
@@ -2169,13 +1964,8 @@ int main()
         phase(mPhVal);
         // Receive TCP from the HeadServer
         //
-        // ⚠️ IT READ ONE MESSAGE PER TICK. At 60 Hz that is 60 messages a second from the head — handoff
-        // acks, entities routed in, reassigns, ghost deltas — and with players crossing zones that is not
-        // enough: found by tools/stress/stress_cluster.py with only 32 players crossing every ~0.7 s, the
-        // head had answered 1 826 REASSIGNs and the zones had read ~50 of the acks. The rest waited in the
-        // socket, the zones re-sent every 300 ms (more traffic), and the tick went to p99 33 ms. Now the
-        // queue is DRAINED each tick, bounded by time so a flood cannot stretch the tick either.
-        // And the buffer was 8 KB: a PKT_GROUP_HANDOFF with 8 vehicles is over 30 KB.
+        // The queue is DRAINED each tick, bounded by time so a flood cannot stretch the tick; the buffer
+        // fits a PKT_GROUP_HANDOFF (8 vehicles > 30 KB). See docs/history/2026-11-29-one-message-per-tick.md
         static std::vector<uint8_t> tcpBufV(DGS::MAX_PACKET_SIZE);
         uint8_t* tcpBuf = tcpBufV.data();
         const auto headDrainUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(3);
@@ -2319,32 +2109,14 @@ int main()
                     }
                     case DGS::PKT_COMMAND:
                     {
-                        // ⚠️ THIS HANDLER DID NOT EXIST, AND WITHOUT IT THE SPLIT WAS A NO-OP.
-                        // `trySplitDown` spawns a child owning [midHigh..xMax] and sends the parent
-                        // `CMD_TRANSFER_SERVER` with the new xMax. Nothing here read it: `xMax` was
-                        // `const`, taken from the environment at boot. And the head does not remember
-                        // the cut either — `updateNodeTopology` overwrites its record of the box with
-                        // whatever the zone reports in PKT_METRICS, which was the unchanged one.
-                        //
-                        // So parent [0..100] and child [51..100] both claimed 51..100 forever, and
-                        // `findTargetNode` returns the FIRST match by insertion order — the parent,
-                        // registered first. The child received nothing at all. The cluster could scale
-                        // up on paper and route exactly as if it had not.
-                        //
-                        // `orchestrator_test` did not catch it because it forces DGS_ZONE_BIN=/bin/true
-                        // and asserts that the resize LEAVES over the socket, not that anyone obeys it.
-                        //
-                        // Shrinking is enough to fix it: everything else already follows. The entities
-                        // now outside the box are handed off by `checkAndTransfer` on the next tick
-                        // (which is what makes the split actually move players), the ghost border moves
-                        // with `isNearBorder`, and the head learns the new box from the very next
-                        // PKT_METRICS because that is where it reads it from.
+                        // Shrinking is what makes a SPLIT real: entities now outside the box are handed off by
+                        // `checkAndTransfer` on the next tick, the ghost border moves with `isNearBorder`, and the head learns
+                        // the new box from the next PKT_METRICS (it overwrites its copy with what the zone reports).
+                        // See docs/history/2026-09-07-split-noop.md
                         auto cmd = pRecv.unpackCommand();
                         if (cmd.purpose != DGS::CMD_TRANSFER_SERVER) break;
 
-                        // WHICH bound is being cut. A split used to be able to cut on X and nothing
-                        // else, so a zone could only ever become a thinner slab and a crowd standing
-                        // in one place could not be divided however many nodes were thrown at it.
+                        // WHICH bound is being cut: any axis, so a crowd standing in one place can be divided.
                         const char  name   = (cmd.resizeAxis == DGS::AXIS_Y) ? 'Y'
                                            : (cmd.resizeAxis == DGS::AXIS_Z) ? 'Z' : 'X';
                         int32_t&    bound  = (cmd.resizeAxis == DGS::AXIS_Y) ? yMax
@@ -2354,18 +2126,9 @@ int main()
                         const int32_t newMax = cmd.chunkX;   // rango nuevo EN ESE EJE
                         const int32_t newMin = cmd.chunkY;
 
-                        // ⚠️ ANTES ESTO SOLO DEJABA ENCOGER, Y ASI LA FUSION ERA IMPOSIBLE. La regla
-                        // era "un resize solo puede encoger", puesta como defensa contra que dos zonas
-                        // reclamaran los mismos chunks. Pero un superviviente que se queda la region
-                        // de otro tiene que CRECER, y sin poder hacerlo el mundo de la victima se
-                        // quedaba sin dueno: medido, `findTargetNode` devolvia -1 cien milisegundos
-                        // despues de fusionar, porque el head reescribe su copia de la caja con la que
-                        // reporta la zona y la zona seguia con la suya.
-                        //
-                        // Quien decide las cajas es el HEAD: es el unico que ve la topologia entera, y
-                        // es el que ahora se niega a fusionar dos cajas cuya union no sea un rectangulo
-                        // (ver `mergeableAxis`). Aqui solo se rechaza lo que no tiene sentido en si
-                        // mismo, un rango invertido.
+                        // A resize may GROW too (a MERGE survivor takes over the victim's region). The HEAD decides boxes —
+                        // it sees the whole topology and refuses merges whose union is not a rectangle (`mergeableAxis`).
+                        // Here only a range that makes no sense by itself (inverted) is rejected.
                         if (newMin > newMax)
                         {
                             std::cout << "[ZoneNode] RESIZE " << name << "[" << newMin << ".." << newMax
@@ -2544,18 +2307,9 @@ int main()
         }
 
         // ── WRITE-THROUGH TO PERSISTENCE ────────────────────────────────────────────────────────
-        // ⚠️ NOTHING IN A RUNNING CLUSTER EVER WROTE AN ENTITY TO MONGO. The persistence node's write
-        // path was reachable only by sending it a raw PKT_ENTITY_TRANSFER over TCP, and in the live
-        // chain nobody does: the zone sends the validator a PKT_VALIDATE_REQ, which the validator
-        // answers with an ACK and forwards nowhere, and the `cache_node` that would have relayed one had no
-        // client in the whole repository. Verified by running head + validator + persistence + zone +
-        // four players for five seconds: `Entity stored` 0, documents in Mongo 0. The write path and
-        // the read path were BOTH orphaned; restoring from an empty database would have been theatre.
-        //
-        // The zone is the right writer: it is the OWNER, so it is the only node that knows the current
-        // state. Periodic, not per update — at 10 Hz per entity a zone of 64 players would be 640
-        // upserts a second to describe a world that changes far more slowly than it is observed.
-        // `ZONE_PERSIST_MS` = 0 turns it off.
+        // The zone is the writer: it is the OWNER, the only node that knows the current state. Periodic,
+        // not per update (a world changes far more slowly than it is observed). `ZONE_PERSIST_MS` = 0 turns
+        // it off. See docs/history/2026-09-04-zone-restore-and-write-through.md
         {
             const uint64_t now = nowMs();
             const uint64_t persistEvery = (uint64_t)std::atoi(
@@ -2565,9 +2319,8 @@ int main()
             {
                 lastPersistMs = now;
 
-                // A dropped connection is ordinary: ask a worker to reconnect and carry on ticking.
-                // Doing it here would put a name resolution back on the tick — the exact bug this file
-                // records twice above.
+                // A dropped connection is ordinary: ask a worker to reconnect and carry on ticking (a reconnect
+                // here would put name resolution on the tick).
                 if (!persistenceUp) spawnLink(/*doRestore*/ false);
 
                 if (persistenceUp)
@@ -2578,16 +2331,9 @@ int main()
                         // Only what we OWN. Writing a ghost would mean persisting a neighbour's
                         // entity from our stale projection of it — two writers for one state.
                         //
-                        // ⚠️ SALVO LOS OBJETOS DEL MUNDO, y sin esta linea no se guardaba ni uno. Un
-                        // jugador demuestra que es suyo reportandose; una piedra tirada no reporta
-                        // nada — para eso existe `STATE_WORLD_OWNED`. Pero el GC lo exime por el BIT y
-                        // este escritor decidia por el LEASE, asi que las dos mitades del sistema
-                        // discrepaban sobre quien es el dueno de una piedra: el recolector la dejaba
-                        // vivir y la persistencia la ignoraba. Resultado exacto de "puse algo y
-                        // manana no estaba", pero por dentro: nunca llego a la base de datos.
-                        //
-                        // La regla es UNA: si lleva el bit, la posee la zona que cubre su chunk. Aqui
-                        // y en el GC, o vuelven a discrepar.
+                        // EXCEPT WORLD OBJECTS: nothing reports a crate, so `STATE_WORLD_OWNED` marks it. ONE rule, here
+                        // and in the GC: with the bit, the zone covering its chunk owns it.
+                        // See docs/history/2026-09-07-world-objects-not-persisted.md
                         const bool worldOwned = (e.state & DGS::STATE_WORLD_OWNED) != 0;
                         if (!worldOwned)
                         {
@@ -2621,12 +2367,8 @@ int main()
             {
                 if (now - it->second > lease)
                 {
-                    // ⚠️ A CRATE IS NOT A PLAYER WHO LEFT. The lease exists so a disconnected client
-                    // stops being served; applied to everything it also means the world cannot contain
-                    // an object, because nothing reports a crate on the ground. `STATE_WORLD_OWNED`
-                    // says "the world vouches for this one" and the GC leaves it alone — measured
-                    // before this existed: three items placed once were gone 3 s later, restore or no
-                    // restore.
+                    // A CRATE IS NOT A PLAYER WHO LEFT: the lease is for disconnected clients; `STATE_WORLD_OWNED`
+                    // says "the world vouches for this one" and the GC leaves it alone.
                     bool worldOwned = false;
                     for (const auto& ent : entities)
                         if (ent.uuid == it->first) { worldOwned = (ent.state & DGS::STATE_WORLD_OWNED) != 0; break; }
@@ -2699,31 +2441,20 @@ int main()
             }
         }
 
-        // ⚠️ CADA CUANTO SE SIMULA Y CADA CUANTO SE ENVIA SON DOS DECISIONES, Y ESTABAN PEGADAS.
-        // La difusion vivia DENTRO del tick, asi que subir la simulacion de 10 a 60 Hz multiplico por
-        // seis el trafico hacia todos los clientes sin que nadie lo pidiera — y el ancho de banda es
-        // justo el recurso escaso aqui, no la CPU (el tick cuesta 0,095 ms). Mas Hz debe decidir lo
-        // FLUIDA que va la simulacion; cuantos datos salen por el cable es otro mando.
-        //
-        // El defecto son los 100 ms de siempre: separar los dos relojes no debe cambiar por su cuenta
-        // lo que sale por el cable, o el cambio deja de ser un refactor y se convierte en una decision
-        // de producto tomada de tapadillo. Subirlo es lo UNICO que hace que un vecino se mueva fluido
-        // sin suavizar en el cliente, y cuesta ancho de banda lineal: es una decision, no un defecto.
-        // `ZONE_BROADCAST_MS` = 0 lo devuelve a "cada tick".
+        // Simulation rate and broadcast rate are separate knobs: more Hz makes the simulation smoother,
+        // bandwidth (the scarce resource here, not CPU) is decided by `ZONE_BROADCAST_MS`. Default 100 ms;
+        // raising it is what makes neighbours move smoothly without client smoothing, at linear bandwidth
+        // cost. 0 = every tick. See docs/history/2026-09-07-tick-60hz-and-decoupled-rates.md
         phase(mPhXfer);
         static uint64_t lastBroadcastMs = 0;
         const uint64_t  bcastEveryMs = (uint64_t)std::atoi(
             DGS::envOr("ZONE_BROADCAST_MS", "100"));
         const bool toca = (bcastEveryMs == 0) || (nowMs() - lastBroadcastMs >= bcastEveryMs);
 
-        // ⚠️ THE WHOLE N×M BROADCAST WENT OUT IN ONE TICK, AND THE SNAPSHOT WAS BUILT EVERY TICK.
-        // Measured with tools/stress/stress_cluster.py: 64 players seeing each other = 4 096 `sendto`
-        // (~7 us each, ~28 ms) in the broadcast tick, so one tick in six blew the 16.7 ms budget (13 %
-        // over budget with nobody even crossing zones, 0.25 % with one player) — and every OTHER tick
-        // re-sealed every entity's frame for nothing. Now the snapshot is built and sealed ONCE per
-        // period and the recipients are SPREAD over the period's ticks: each client still gets one
-        // snapshot every `ZONE_BROADCAST_MS`, no single tick carries the N×M. One tick of slack is kept
-        // so the last slice still leaves inside the period.
+        // The snapshot is built and sealed ONCE per period and the recipients are SPREAD over the period's
+        // ticks: each client still gets one snapshot every `ZONE_BROADCAST_MS`, no single tick carries the
+        // N×M. One tick of slack is kept so the last slice still leaves inside the period.
+        // See docs/history/2026-11-29-broadcast-spread.md
         static BroadcastFrames snapshot;
         static int slice = 0, slices = 1;
         static DGS::PerceptionFilter perception(perceptionConfigFromEnv());
@@ -2888,11 +2619,8 @@ int main()
         auto end = std::chrono::high_resolution_clock::now();
         metrics.performance = std::chrono::duration<float, std::milli>(end - start).count();
 
-        // ⚠️ LA TELEMETRIA NO VA AL RITMO DE LA SIMULACION. Esto se enviaba UNA VEZ POR TICK, asi que
-        // subir el tick de 10 a 60 Hz habria multiplicado por seis el trafico hacia el head y el
-        // tamaño de sus logs sin decir nada nuevo: el orquestador decide con medias moviles sobre
-        // decenas de segundos, y 10 muestras por segundo ya son mas de las que mira. Cada cuanto se
-        // MIDE y cada cuanto se SIMULA son preguntas distintas.
+        // Telemetry has its own period, not the tick's: the orchestrator decides on moving averages over
+        // tens of seconds. How often we MEASURE and how often we SIMULATE are different questions.
         {
             static uint64_t lastMetricsMs = 0;
             const uint64_t everyMs = (uint64_t)std::atoi(
@@ -2908,19 +2636,13 @@ int main()
             }
         }
 
-        // A FIXED PERIOD, not a fixed pause. `usleep()` slept the whole budget ON TOP of everything the
-        // tick had already spent, so the period was always longer than the design assumes — and grew
-        // with load. Sleeping only the remainder makes the tick a real rate, and when the work
-        // genuinely overruns the budget it now shows up as a rate drop instead of silently stretching.
+        // A FIXED PERIOD, not a fixed pause: sleep only the remainder, so a real overrun shows as a rate
+        // drop instead of silently stretching the period.
         //
-        // ⚠️ 60 Hz, NO 10. El periodo era de 100 ms "por diseño", y el diseño no lo sostenia ninguna
-        // medida: el tick cuesta 0,095 ms de MEDIANA y 0,17 en el p99 — el 0,1 % del presupuesto que
-        // tenia. Lo que costaba esa decision se veia en la pantalla del jugador: la posicion de un
-        // vecino llegaba diez veces por segundo, asi que alguien andando a 5 m/s daba zancadas de
-        // medio metro, y eso se lee como latencia del servidor aunque el servidor conteste en 2 ms.
-        // A 16,6 ms el mismo trabajo ocupa el 0,6 % y la posicion llega seis veces mas a menudo.
-        // Lo que sube seis veces es el ancho de banda de difusion, no la CPU; el radio de interes es
-        // lo que acota eso, no el reloj.
+        // 60 Hz: the tick costs ~0.1 ms (0.6% of a 16.6 ms budget), and a faster tick is what makes a
+        // neighbour's position update often enough. What scales with Hz is broadcast bandwidth, which the
+        // interest radius and `ZONE_BROADCAST_MS` bound, not the clock.
+        // See docs/history/2026-09-07-tick-60hz-and-decoupled-rates.md
         {
             phase(mPhRest);
             const int64_t spentUs = std::chrono::duration_cast<std::chrono::microseconds>(

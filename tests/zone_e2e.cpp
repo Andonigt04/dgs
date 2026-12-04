@@ -159,8 +159,7 @@ static void fakeSocial(std::atomic<bool>& ready)
 }
 
 /** @brief Sends the entity over UDP the way a client does: a PKT_ENTITY_TRANSFER honouring
- *  `dataSize`. It used to be the RAW struct, recognised by the zone through an exact size comparison —
- *  4160 B per update where 62 will do, and a rule that could not survive the payload being variable. */
+ *  `dataSize` (see docs/history/2026-09-04-broadcast-full-struct.md). */
 static void sendEntity(DGS::UDPSocket& udp, uint32_t uuid, float x, float maxSpeed)
 {
     DGS::EntityTransfer e{};

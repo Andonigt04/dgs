@@ -3,21 +3,9 @@
 //
 // Every link in this system relies on that. `TCPSocket::send` writes a 4-byte `htonl` length prefix
 // and `TCPSocket::receive` reads exactly one message with `recvAll`, which is why nodes can decode a
-// packet straight out of a read without accumulating a stream. Nothing tested it, and the one place
-// where the contract broke took everything after it down with it.
-//
-// ⚠️ A MESSAGE TOO BIG FOR THE READER'S BUFFER USED TO DESYNCHRONISE THE CONNECTION FOR EVER.
-// `receive` returned -1 WITHOUT consuming the payload, so the next call read four bytes from the
-// middle of that payload and took them for a length. Measured with a 277-byte message sent into a
-// 256-byte reader followed by three ordinary ones:
-//
-//     read -1   (the oversized one, correctly refused — but its bytes are still in the stream)
-//     read -1   (four bytes of payload read as a length)
-//     read 255  <- 255 BYTES OF GARBAGE HANDED BACK AS A VALID PACKET
-//     read -1
-//
-// So the three innocent messages behind it were lost AND a node would have decoded arbitrary bytes as
-// a typed packet. It is now consumed and discarded: one message is lost, the stream stays in step.
+// A message too big for the reader's buffer must be consumed and discarded (one message lost, the
+// stream stays in step), never left in the stream to be read as a length.
+// See docs/history/2026-09-04-oversized-length-desync.md
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 #include "include/dgs/network.h"
 #include "include/dgs/packet.h"
@@ -127,7 +115,7 @@ int main()
     check(reads.size() == 5 && reads[0] == -1,
           "the oversized message is REFUSED (it does not fit, and is not truncated into the buffer)");
 
-    // THE POINT. Before the fix these three were lost and one read came back as garbage.
+    // THE POINT: the three messages behind the oversized one arrive intact.
     bool survived = reads.size() == 5;
     for (int i = 1; i <= 3 && survived; ++i)
         survived = reads[i] > 0 && types[i] == DGS::PKT_CHAT && uuids[i] == (uint32_t)(99 + i);

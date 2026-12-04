@@ -1,16 +1,11 @@
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 // place_action_e2e — poner una mesa es PEDIRLO, no hacerlo.
 //
-// Antes un cliente creaba objetos del mundo el mismo: mandaba un `EntityTransfer` con
-// `STATE_WORLD_OWNED` —el bit que exime del recolector de leases— y la zona se lo creia. O sea que un
-// cliente modificado podia sembrar el mundo de objetos que no caducan nunca. La zona ya no acepta ese
-// bit por el enlace de un jugador (`client_claims_e2e`), y esto es lo que lo sustituye: el cliente
-// PIDE, el validador decide, y solo entonces el SERVIDOR crea la entidad.
-//
-// La ruta ya existia y no la alcanzaba nadie: el validador distingue `kind=0` (movimiento, falla
-// abierto suavizado) de `kind=1` (accion, falla CERRADO) desde hace tiempo, pero la zona ponia
-// `kind = 0` en todas sus peticiones. Un movimiento mal aceptado se corrige en el siguiente paquete;
-// un objeto creado de mas se queda.
+// Placing a table is ASKING for it, not doing it. The zone does not accept `STATE_WORLD_OWNED` from a
+// player's link (`client_claims_e2e`); instead the client ASKS, the validator decides (`kind=1`,
+// fails CLOSED), and only then does the SERVER create the entity. A wrongly accepted movement is
+// corrected by the next packet; an object created by mistake stays.
+// See docs/history/2026-09-07-player-actions-path.md
 //
 // Las cuatro fases, y cada una es la que impide leer mal a las otras:
 //

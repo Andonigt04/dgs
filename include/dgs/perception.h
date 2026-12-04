@@ -203,12 +203,9 @@ namespace DGS
                     s.sent = true;
                     continue;
                 }
-                // ⚠️ THE HOLD DELAYS THE `gone`, NOT THE HIDING. It used to keep SENDING the target for
-                // holdMs after the module said "not seen" — i.e. 200-300 ms of fresh positions from
-                // behind the wall, which is the very leak this exists to stop (seen in perception_e2e:
-                // A was sent B at 700, on the far side). Now no new position leaves once it is hidden;
-                // the client keeps it frozen where it was last seen for holdMs, and only then is told
-                // to remove it — so a target flickering at a corner does not churn remove/create.
+                // THE HOLD DELAYS THE `gone`, NOT THE HIDING: no new position leaves once the target is hidden; the
+                // client keeps it frozen where last seen for holdMs and only then removes it, so a target flickering
+                // at a corner does not churn remove/create. See docs/history/2026-11-29-perception-hold-leak.md
                 if (s.sent)
                 {
                     if (nowMs - s.lastSeenMs < m_cfg.holdMs) continue;   // frozen on the client: no sound either

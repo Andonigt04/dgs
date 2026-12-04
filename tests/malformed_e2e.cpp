@@ -1,11 +1,9 @@
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 // malformed_e2e — no packet, however short, takes a node down.
 //
-// Found by `tools/fuzz/boofuzz_nodes.py` on its SECOND test case: a frame of length 1 holding the
-// single byte PKT_ZONE_QUERY (5 bytes on the wire) killed `head_server_node`. The decoder threw — the
-// correct reaction to a short buffer — and nothing between it and the epoll loop caught it, so
-// `std::terminate` took the orchestrator of the whole cluster with it. Zone queries are open to
-// clients, so node authentication does not stand in front of this: anybody could do it.
+// A decoder throwing on a short buffer is correct; the node must catch it. Zone queries are open to
+// clients, so node authentication does not stand in front of this.
+// See docs/history/2026-11-28-malformed-packet-terminate.md
 //
 // Boofuzz is the wide search; this is the regression that runs on every commit. It starts the real
 // head, validator, social node and zone and sends, to EVERY port each of them listens on, every
@@ -222,11 +220,11 @@ int main(int argc, char** argv)
     check(validatorAnswers(), "control: the validator answers a PKT_VALIDATE_REQ");
     check(socialAnswers(),    "control: the social node relays a chat to another connection");
 
-    // ── Half a frame, held open (found by boofuzz on the head, case 703) ──────────────────────────
-    // A length prefix that promises 2 bytes, ONE byte, and the connection kept open. Every node read
-    // whole frames with a blocking `receive` inside its only loop, so it waited for that byte for as long
-    // as the peer cared to wait — answering nobody. Twenty such peers on each node's TCP port, and each
-    // must still do its job at once. (Raw sockets: `TCPSocket::send` would frame it properly.)
+    // ── Half a frame, held open ───────────────────────────────────────────────────────────────────
+    // A length prefix that promises 2 bytes, ONE byte, and the connection kept open: no node may wait for
+    // the missing byte inside its only loop. Twenty such peers on each node's TCP port, and each must
+    // still do its job at once. See docs/history/2026-11-28-slowloris-half-frame.md
+    // (Raw sockets: `TCPSocket::send` would frame it properly.)
     struct Probe { const char* name; int port; uint8_t type; bool (*answers)(); };
     const Probe probes[] = {
         {"head",      kHead,      DGS::PKT_ZONE_LIST,    headAnswers},
