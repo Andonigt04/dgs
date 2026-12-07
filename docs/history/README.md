@@ -41,6 +41,20 @@ Each file has: **Problem · Cause · Fix · Measurements · Guarded by · Where*
 | 2026-09-04 | [The validator silently dropped truncated datagrams](2026-09-04-validator-exact-size-drop.md) | validador_node |
 | 2026-09-04 | [The validator never started in a real cluster](2026-09-04-validator-never-started.md) | validador_node |
 | 2026-09-04 | [Nothing ever wrote or restored an entity](2026-09-04-zone-restore-and-write-through.md) | zone_node, persistance_node |
+| 2026-09-04 | [Capacity, measured (zone load ramp, 1000/2000 players)](2026-09-04-capacity-measured.md) | zone_node, tools/load_zone |
+| 2026-09-04 | [Persistence, live: the node only ever wrote](2026-09-04-persistence-live.md) | persistance_node |
+| 2026-09-04 | [A node that would not start (validator waited for a Command)](2026-09-04-validator-waited-for-command.md) | validador_node |
+| 2026-09-04 | [Running the CI without a runner](2026-09-04-ci-never-ran.md) | CI (ci.yml, tsan) |
+| 2026-09-04 | [The game plane, encrypted (AES-256-GCM)](2026-09-04-udp-game-plane-encrypted.md) | network (UDP crypto) |
+| 2026-09-04 | [What anyone on the path can read (mutual TLS, poll vs TLS, two threads, handshake deadline)](2026-09-04-tls-on-every-link.md) | network (TCPSocket TLS) |
+| 2026-09-04 | [Who is allowed to be a node (DGS_CLUSTER_SECRET)](2026-09-04-node-authentication.md) | all nodes |
+| 2026-09-04 | [Bans that survive a restart](2026-09-04-bans-survive-restart.md) | social_node, persistance_node |
+| 2026-09-04 | [One send is one receive (oversized message desynchronised the stream)](2026-09-04-one-send-one-receive.md) | network (TCPSocket) |
+| 2026-09-04 | [A node that was removed: cache_node](2026-09-04-cache-node-removed.md) | cache_node (removed) |
+| 2026-09-04 | [The dgs tool: injection, pkill -f, constant status](2026-09-04-dgs-cli-defects.md) | tools/dgs_cli |
+| 2026-09-04 | [Interest management, measured](2026-09-04-interest-management-measured.md) | zone_node |
+| 2026-09-04 | [Handing an entity over (lost entities, client never triggered handoff, zeroed Stats)](2026-09-04-handoff-at-least-once.md) | zone_node, client |
+| 2026-09-04 | [Restoring a zone (both ends of persistence orphaned)](2026-09-04-restoring-a-zone.md) | zone_node, persistance_node |
 | 2026-09-07 | [Chat on the head blocked zone queries](2026-09-07-chat-moved-off-head.md) | head_server_node, social_node |
 | 2026-09-07 | [The client made zone handoffs unreachable](2026-09-07-client-border-crossing.md) | client |
 | 2026-09-07 | [The zone believed what a client said about itself](2026-09-07-client-declared-stats.md) | zone_node |
@@ -72,6 +86,13 @@ Each file has: **Problem · Cause · Fix · Measurements · Guarded by · Where*
 | 2026-09-07 | [World objects vanished (GC) or were never saved](2026-09-07-world-objects-not-persisted.md) | zone_node |
 | 2026-09-07 | [The default zone covered 100 metres](2026-09-07-zone-default-region.md) | zone_node |
 | 2026-09-07 | [A zone query for unserved space failed in silence](2026-09-07-zone-query-silent-miss.md) | head_server_node, client |
+| 2026-09-07 | [A second node that would not start (validator needed persistence)](2026-09-07-validator-needed-persistence.md) | validador_node |
+| 2026-09-07 | [A world with things in it (lease purged props)](2026-09-07-world-owned-entities.md) | zone_node |
+| 2026-09-07 | [The other half of the client (UDP never read)](2026-09-07-client-never-read-udp.md) | client |
+| 2026-09-07 | [Two things on one wire (82 ms zone query, chat blocking the head)](2026-09-07-nagle-and-chat-on-head.md) | network, head_server_node, social_node |
+| 2026-09-07 | [Each chat channel where its audience lives](2026-09-07-chat-channels.md) | zone_node, social_node |
+| 2026-09-07 | [A key a player was never handed (keys from the login)](2026-09-07-login-session-keys.md) | client, login |
+| 2026-09-07 | [fill_world: what it taught by being wrong first](2026-09-07-fill-world-notes.md) | tools/fill_world |
 | 2026-09-22 | [A player who never arrived looked like a viewer bug](2026-09-22-silent-new-player.md) | zone_node |
 | 2026-11-28 | [Reconnecting to the head froze the zone's tick](2026-11-28-head-reconnect-stops-tick.md) | zone_node |
 | 2026-11-28 | [One truncated packet killed a node](2026-11-28-malformed-packet-terminate.md) | head, validator, social |
@@ -91,3 +112,5 @@ Each file has: **Problem · Cause · Fix · Measurements · Guarded by · Where*
 | 2026-11-29 | [Validation requests sent 4 KB of raw struct](2026-11-29-validate-req-raw-struct.md) | packet, zone_node |
 | 2026-11-29 | [Any client could take over a world object](2026-11-29-world-object-takeover.md) | zone_node |
 | 2026-11-29 | [The zone's UDP drain chased live traffic](2026-11-29-zone-udp-nonblocking.md) | zone_node |
+| 2026-11-29 | [What writing the stress test found](2026-11-29-stress-test-findings.md) | zone_node, validador_node |
+| 2026-11-29 | [What fuzzing, Boofuzz and the scanners found](2026-11-29-attack-findings.md) | all nodes, images, k8s |
