@@ -19,6 +19,7 @@
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 #include "include/dgs/network.h"
 #include "include/dgs/packet.h"
+#include "include/dgs/log_entity.h"
 
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -88,6 +89,39 @@ static void fakeHead(std::atomic<bool>& ready)
     for (auto& t : conns) t.join();
 }
 
+/// Stands in for persistence: adds up the player stats the zone sends.
+static std::atomic<int> g_statPlaced{0}, g_statRemoved{0}, g_statStrangers{0};
+static void fakePersistence(std::atomic<bool>& stop)
+{
+    DGS::TCPSocket s;
+    if (!s.listen(21987)) return;
+    timeval tv{}; tv.tv_usec = 200000;
+    setsockopt(s.getSocketFD(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    std::vector<std::thread> conns;
+    while (!stop)
+    {
+        const int fd = s.accept();
+        if (fd < 0) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
+        conns.emplace_back([&s, &stop, fd, tv] {
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            std::vector<uint8_t> buf(DGS::MAX_PACKET_SIZE);
+            while (!stop)
+            {
+                const int n = s.receive(fd, buf.data(), buf.size());
+                if (n == 0) break;
+                if (n < 0) continue;
+                DGS::Packet p; p.setBuffer(buf.data(), (size_t)n);
+                if (p.getType() != DGS::PKT_PLAYER_STATS) continue;
+                const DGS::PlayerStatsDelta d = p.unpackPlayerStats();
+                if (d.uuid != 4242) { ++g_statStrangers; continue; }
+                g_statPlaced += (int)d.placed; g_statRemoved += (int)d.removed;
+            }
+            s.closeClient(fd);
+        });
+    }
+    for (auto& t : conns) t.join();
+}
+
 static pid_t spawnValidator(const char* bin, const char* so, const char* verdict)
 {
     std::fflush(stdout);
@@ -126,6 +160,7 @@ static pid_t spawnZone(const char* bin)
     setenv("PERSISTENCE_PORT",   "21987", 1);
     setenv("ZONE_RESTORE", "0", 1);
     setenv("ZONE_PERSIST_MS", "0", 1);
+    setenv("ZONE_STATS_MS", "300", 1);
     setenv("CHUNK_X_MIN", "0", 1); setenv("CHUNK_X_MAX", "100", 1);
     setenv("CHUNK_Y_MIN", "0", 1); setenv("CHUNK_Y_MAX", "100", 1);
     setenv("CHUNK_Z_MIN", "0", 1); setenv("CHUNK_Z_MAX", "100", 1);
@@ -220,6 +255,8 @@ int main(int argc, char** argv)
 
     std::atomic<bool> ready{false};
     std::thread head(fakeHead, std::ref(ready));
+    std::atomic<bool> stopPers{false};
+    std::thread pers(fakePersistence, std::ref(stopPers));
     while (!ready) std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
     DGS::UDPSocket player, obs;
@@ -300,6 +337,53 @@ int main(int argc, char** argv)
     std::printf("    REMOVE aceptado -> sigue ahi: %s\n", gone ? "NO" : "SI");
     check(gone, "E · y REMOVE lo destruye de verdad");
 
+    // ══ G. A LOG: many records in one object (dug ground) ══════════════════════════════════════════
+    {
+        auto append = [&](uint32_t rec) {
+            DGS::ActionRequest a{};
+            a.requestId = g_reqSeq++; a.actor = 4242; a.action = DGS::ACTION_APPEND;
+            a.chunkX = a.chunkY = a.chunkZ = kChunk; a.pos[0] = 300.0f;
+            DGS::LogHead h{ DGS::kLogMagic, 4, 16, 0, 0 };
+            const uint32_t key = 77, body[4] = { rec, 1, 2, 3 };
+            std::memcpy(a.data, &h, 8); std::memcpy(a.data + 8, &key, 4); std::memcpy(a.data + 12, body, 16);
+            a.dataSize = 28;
+            DGS::Packet p; p.pack(a);
+            player.send("127.0.0.1", kZoneUdp, p.getRawData(), p.getSize());
+            return a.requestId;
+        };
+        int yes = 0;
+        for (uint32_t i = 0; i < 80; ++i) yes += waitVerdict(player, append(i), 1500) == 1;
+        check(yes == 80, "G · cada registro recibe su si");
+        check(waitVerdict(player, append(5), 1500) == 1, "G · repetir uno (respuesta perdida) tambien dice que si");
+        // 67 caben en un segmento: 80 son DOS objetos, y ningun registro se repite ni se pierde.
+        std::vector<std::vector<uint8_t>> segs(4); int frames = 0;
+        uint8_t buf[8192]; std::string from; int port = 0;
+        // What was sent WHILE it grew is still in the socket: let it out, or it counts as sent at rest.
+        for (const uint64_t stop = nowMs() + 1000; nowMs() < stop;) obs.receive(buf, sizeof(buf), from, port);
+        const uint64_t t0 = nowMs();
+        while (nowMs() - t0 < 10000)
+        {
+            DGS::Packet hello; hello.pack(DGS::PKT_OBSERVE); hello.writeString(kToken);
+            obs.send("127.0.0.1", kZoneUdp, hello.getRawData(), hello.getSize());
+            const int n = obs.receive(buf, sizeof(buf), from, port);
+            if (n < 1 || buf[0] != DGS::PKT_ENTITY_TRANSFER) continue;
+            DGS::Packet p; p.setBuffer(buf, (size_t)n);
+            DGS::EntityTransfer e{}; DGS::LogView v;
+            if (!p.tryUnpackEntityTransfer(e) || !DGS::parseLog(e.data, e.dataSize, v) || v.head.segment > 3) continue;
+            ++frames; segs[v.head.segment].assign(e.data, e.data + e.dataSize); uuid = e.uuid;
+        }
+        std::vector<uint32_t> seen; DGS::LogView v;
+        for (const auto& s : segs) if (DGS::parseLog(s.data(), s.size(), v))
+            for (size_t i = 0; i < v.count; ++i) { uint32_t r; std::memcpy(&r, v.record(i), 4); seen.push_back(r); }
+        bool inOrder = seen.size() == 80;
+        for (size_t i = 0; inOrder && i < 80; ++i) inOrder = seen[i] == i;
+        std::printf("    log: %zu registros en orden · %d difusiones en 10 s (a 10 Hz serian ~200)\n", seen.size(), frames);
+        check(inOrder && !segs[1].empty() && segs[2].empty(), "G · los 80, en orden y en dos segmentos");
+        check(frames >= 4 && frames <= 16, "G · quieto se difunde cada pocos segundos, no cada periodo");
+        const uint32_t del = askAction(player, 4242, DGS::ACTION_REMOVE, uuid, 0.0f);
+        check(waitVerdict(player, del, 800) != 1, "G · y nadie borra el registro de todos de un golpe");
+    }
+
     g_done = true; kill(zone, SIGTERM); kill(val, SIGTERM);
     int st = 0; waitpid(zone, &st, 0); waitpid(val, &st, 0);
     head.join();
@@ -350,6 +434,14 @@ int main(int argc, char** argv)
 
     g_done = true; kill(zone, SIGTERM); waitpid(zone, &st, 0);
     head3.join();
+
+    // ══ H. LAS ESTADISTICAS ═════════════════════════════════════════════════════════════════════
+    // UNA pieza colocada y UNA destruida en toda la prueba: ni MOVE, ni los 80 registros de cavar, ni
+    // lo rechazado (B), ni lo que no tuvo a quien preguntar (C) cuentan como construir.
+    stopPers = true; pers.join();
+    std::printf("    stats: %d colocadas, %d destruidas\n", g_statPlaced.load(), g_statRemoved.load());
+    check(g_statPlaced == (verb == DGS::ACTION_PLACE ? 1 : 0) && g_statRemoved == 1 && g_statStrangers == 0,
+          "H · solo cuenta lo ACEPTADO, una vez, y a quien lo hizo");
 
     std::printf("\n%d/%d comprobaciones\n", g_pass, g_pass + g_fail);
     return g_fail == 0 ? 0 : 1;

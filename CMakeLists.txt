@@ -6,7 +6,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-find_package(OpenSSL REQUIRED)
+if(NOT TARGET OpenSSL::SSL)   # brought by whoever includes this project (the engine builds it), or the system's
+    find_package(OpenSSL REQUIRED)
+endif()
 find_package(Threads REQUIRED)
 add_library(httplib INTERFACE)
 # ⚠️ CMAKE_CURRENT_SOURCE_DIR y no CMAKE_SOURCE_DIR: como subproyecto (FetchContent del motor/juego),
@@ -133,10 +135,16 @@ endif() # DGS_BUILD_NODES
 
 add_library(dgs_client STATIC src/client.cpp ${COMMON_SRCS})
 target_link_libraries(dgs_client httplib::httplib)
+if(WIN32)
+    target_link_libraries(dgs_client ws2_32 crypt32)
+endif()
 set_target_properties(dgs_client PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-install(TARGETS dgs_client ARCHIVE DESTINATION external/dgs/sdk)
-install(DIRECTORY include/ DESTINATION external/dgs/include)
+# The SDK, only from this project's own build: inside a game it would end up in what the player downloads.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    install(TARGETS dgs_client ARCHIVE DESTINATION external/dgs/sdk)
+    install(DIRECTORY include/ DESTINATION external/dgs/include)
+endif()
 
 if (DGS_BUILD_NODES)
 
@@ -146,6 +154,8 @@ if (DGS_BUILD_NODES)
 # TESTS
 add_executable(ping_pong_test tests/ping_pong.cpp ${COMMON_SRCS})
 add_executable(thread_pool_test tests/thread_pool_test.cpp ${COMMON_SRCS})
+# The social plane a player can touch, without sockets: friends, guilds and the Law (contracts).
+add_executable(law_test tests/law_test.cpp ${COMMON_SRCS})
 add_executable(logger_test tests/logger_test.cpp ${COMMON_SRCS})
 # The transport's own contract: one send is one receive, and a message that does not fit must not take
 # the rest of the connection down with it.
@@ -301,6 +311,10 @@ target_link_libraries(ghost_e2e_test Threads::Threads)
 # `social_node`: chat, guilds and accounts. 221 lines with no coverage.
 add_executable(social_e2e_test tests/social_e2e.cpp ${COMMON_SRCS})
 target_link_libraries(social_e2e_test Threads::Threads)
+# Players asking for friends, guilds and contracts (the Law) over the player port, with tickets, and
+# all of it back after the social node restarts.
+add_executable(social_law_e2e_test tests/social_law_e2e.cpp ${COMMON_SRCS})
+target_link_libraries(social_law_e2e_test Threads::Threads)
 
 # The validator's UDP path + MEASUREMENT with a degraded network. The whole system had always been
 # tested over loopback, the most benevolent network in existence.
@@ -328,6 +342,10 @@ if (DGS_HAVE_MONGO)
     # loudly without one, and DGS_REQUIRE_MONGO turns that skip into a failure where CI provides it.
     add_executable(restore_e2e_test tests/restore_e2e.cpp ${COMMON_SRCS})
     target_link_libraries(restore_e2e_test Threads::Threads)
+
+    # What a player has done reaches the database and adds up across zones.
+    add_executable(player_stats_e2e_test tests/player_stats_e2e.cpp ${COMMON_SRCS})
+    target_link_libraries(player_stats_e2e_test mongo::mongocxx_shared mongo::bsoncxx_shared Threads::Threads)
 
     # A ban must survive a restart of the social node.
     add_executable(social_persist_e2e_test tests/social_persist_e2e.cpp ${COMMON_SRCS})
@@ -372,6 +390,7 @@ add_test(NAME perception_e2e COMMAND perception_e2e_test
          $<TARGET_FILE:zone_node> $<TARGET_FILE:stub_rules_perception> $<TARGET_FILE:stub_rules>)
 add_test(NAME robust      COMMAND robust_test)
 add_test(NAME thread_pool COMMAND thread_pool_test)
+add_test(NAME law         COMMAND law_test)
 add_test(NAME logger      COMMAND logger_test)
 add_test(NAME ping_pong   COMMAND ping_pong_test $<TARGET_FILE:head_server_node>)
 # `spawn_parity_test` was ALREADY a real test (CHECK + a non-zero exit on failure). Simply nobody ran
@@ -435,6 +454,7 @@ set_tests_properties(malformed_e2e PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
 add_test(NAME ghost_e2e COMMAND ghost_e2e_test
          $<TARGET_FILE:zone_node> $<TARGET_FILE:stub_rules>)
 add_test(NAME social_e2e COMMAND social_e2e_test $<TARGET_FILE:social_node>)
+add_test(NAME social_law_e2e COMMAND social_law_e2e_test $<TARGET_FILE:social_node>)
 add_test(NAME net_degraded COMMAND net_degraded_test
          $<TARGET_FILE:validador_node> $<TARGET_FILE:stub_rules>)
 add_test(NAME zone_policy_e2e COMMAND zone_policy_e2e_test
@@ -448,6 +468,10 @@ if (DGS_HAVE_MONGO)
              $<TARGET_FILE:zone_node> $<TARGET_FILE:persistance_node>)
     set_tests_properties(restore_e2e PROPERTIES RUN_SERIAL TRUE TIMEOUT 180)
 
+    add_test(NAME player_stats_e2e COMMAND player_stats_e2e_test
+             $<TARGET_FILE:zone_node> $<TARGET_FILE:persistance_node>)
+    set_tests_properties(player_stats_e2e PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
+
     add_test(NAME social_persist_e2e COMMAND social_persist_e2e_test
              $<TARGET_FILE:social_node> $<TARGET_FILE:persistance_node>)
     set_tests_properties(social_persist_e2e PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
@@ -455,9 +479,9 @@ endif()
 
 # The round trip opens a fixed port (24424): two at once would collide. `RUN_SERIAL` prevents it.
 # Both spawn processes that bind fixed ports: in parallel they would collide with each other.
-set_tests_properties(ping_pong validator_e2e zone_e2e reconnect_e2e action_e2e ghost_e2e social_e2e net_degraded zone_policy_e2e head_routing_e2e
+set_tests_properties(ping_pong validator_e2e zone_e2e reconnect_e2e action_e2e ghost_e2e social_e2e social_law_e2e net_degraded zone_policy_e2e head_routing_e2e
                      PROPERTIES RUN_SERIAL TRUE TIMEOUT 180)
-set_tests_properties(wire socket_framing robust thread_pool logger spawn_parity PROPERTIES TIMEOUT 60)
+set_tests_properties(wire socket_framing robust thread_pool logger spawn_parity law PROPERTIES TIMEOUT 60)
 
 endif() # DGS_BUILD_NODES
 

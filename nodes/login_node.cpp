@@ -299,6 +299,19 @@ int main(int argc, char** argv)
     const bool openRegistration = openReg && std::string(openReg) == "1";
     const uint64_t epoch = (uint64_t)envD("WORLD_EPOCH_MS", (double)wallMs());
 
+    // PAGES THAT MAY LOG IN FROM A BROWSER: the launcher's own window always, and whatever WEB_ORIGINS lists
+    // (comma-separated, e.g. "https://play.example.com"). Any other website gets no permission from us, so it
+    // cannot use its visitors to try passwords. The game itself is not a browser and is not affected.
+    const std::string origins = std::string(",tauri://localhost,http://tauri.localhost,https://tauri.localhost,") + DGS::envOr("WEB_ORIGINS", "") + ",";
+    api->set_post_routing_handler([&origins](const httplib::Request& req, httplib::Response& res) {
+        const std::string o = req.get_header_value("Origin");
+        if (o.empty() || o.find(',') != std::string::npos || origins.find("," + o + ",") == std::string::npos) return;
+        res.set_header("Access-Control-Allow-Origin", o);
+        res.set_header("Vary", "Origin");
+        res.set_header("Access-Control-Allow-Headers", "Content-Type");
+    });
+    api->Options("/api/.*", [](const httplib::Request&, httplib::Response& res) { res.status = 204; });
+
     auto credentials = [](const httplib::Request& req, std::string& name, std::string& pw) {
         return (jsonField(req.body, "username", name) || jsonField(req.body, "email", name)) && jsonField(req.body, "password", pw);
     };

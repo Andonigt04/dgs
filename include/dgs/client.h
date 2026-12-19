@@ -7,6 +7,7 @@
 #include "include/dgs/world_clock.h"
 #include "include/dgs/perception.h"
 #include "include/dgs/ticket.h"
+#include "include/dgs/social_graph.h"
 
 #include <string>
 #include <vector>
@@ -95,6 +96,15 @@ namespace DGS
         std::vector<EntityTransfer> pollEntities();
         std::vector<GhostDelta>     pollGhosts();
         std::vector<ChatMessage>    pollChats();
+
+        /// THE SOCIAL PLANE A PLAYER CAN ASK OF (social_graph.h, law.h): befriend, guilds, contracts.
+        /// Sends `r` with a fresh `reqId` and returns it (0 = no social link): the answer comes back as a
+        /// PKT_SOCIAL_REPLY carrying that id.
+        uint32_t sendSocialRequest(Social::Request r);
+        /// Everything the social node sent that is not chat, in order: replies, notices (an ask, an
+        /// invite), deltas (friends, guild roster), guild names, contracts and templates — whole
+        /// packets, for the game to unpack with social_graph.h / law.h. Bounded like the world queue.
+        std::vector<Packet>         pollSocial();
 
         /// PERCEPTION (perception.h). What the character only HEARS: anonymous points (cell centre +
         /// loudness), the latest whole set — no uuid, no type, by design. Empty = silence.
@@ -269,6 +279,8 @@ namespace DGS
         std::vector<EntityTransfer> m_incomingEntities;
         std::vector<GhostDelta>     m_incomingGhosts;
         std::vector<ChatMessage>    m_incomingChats;
+        std::vector<Packet>         m_incomingSocial;
+        std::atomic<uint32_t>       m_socialReqId{0};
         std::vector<SoundPoint>     m_soundPoints;
         std::vector<uint32_t>       m_gone;
 

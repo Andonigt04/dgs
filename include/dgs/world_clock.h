@@ -17,6 +17,7 @@
 // through the round trip. Of several samples, the one with the SHORTEST round trip wins — its error is
 // bounded by RTT/2, and a sample that queued behind something else is the one most likely wrong.
 
+#include "include/dgs/os_socket.h"
 #include "include/dgs/game_module.h"
 #include "include/dgs/network.h"
 #include "include/dgs/packet.h"
@@ -263,8 +264,7 @@ namespace DGS
                 }
                 backoffMs = 500;
                 warned = false;
-                { struct timeval tv { 0, 200000 };
-                  setsockopt(s.getSocketFD(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)); }
+                os::setTimeoutMs(s.getSocketFD(), SO_RCVTIMEO, 200);
                 uint64_t nextReqNs = 0;
                 uint32_t seq = 0;
                 while (m_running)

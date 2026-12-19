@@ -1,3 +1,6 @@
+#include "include/dgs/player_stats.h"
+#include "include/dgs/log_entity.h"
+#include <unordered_set>
 #include "include/dgs/network.h"
 #include "include/dgs/world_clock.h"
 #include "include/dgs/packet.h"
@@ -287,9 +290,12 @@ void emitGhostDeltas(DGS::TCPSocket& tcp,
                      int32_t zMin, int32_t zMax,
                      int32_t threshold)
 {
+    static DGS::LogBroadcast logs;
     for (const auto& e : entities)
     {
         if (!isNearBorder(e, xMin, xMax, yMin, yMax, zMin, zMax, threshold)) continue;
+        const bool log = (e.state & DGS::STATE_WORLD_OWNED) && DGS::isLog(e.data, e.dataSize);
+        if (log && !logs.due(e.uuid, e.dataSize, nowMs())) continue;
 
         DGS::GhostDelta delta{};
         delta.uuid   = e.uuid;
@@ -319,6 +325,14 @@ void emitGhostDeltas(DGS::TCPSocket& tcp,
         {
             delta.dirtyMask |= DGS::DIRTY_STATS;
             delta.stats = e.stats;
+        }
+
+        if (log)   // a log never moves: all it has to tell is what is written in it
+        {
+            delta.dirtyMask |= DGS::DIRTY_TRANSFORM | DGS::DIRTY_INVENTORY;
+            for (int i = 0; i < 3; ++i) delta.pos[i] = e.pos[i];
+            delta.dataSize = e.dataSize;
+            std::memcpy(delta.data, e.data, e.dataSize);
         }
 
         if (delta.dirtyMask == 0) continue;
@@ -353,6 +367,7 @@ struct BroadcastFrames
         std::vector<uint8_t> bytes;
         uint32_t uuid;
         float    gx, gy, gz;    // global position, for deciding who is near enough to care
+        bool     ground = false;   // a log (log_entity.h): part of the place, not something a character sees or not
     };
     std::vector<Frame> frames;
 };
@@ -363,9 +378,12 @@ static BroadcastFrames buildBroadcast(const std::vector<DGS::EntityTransfer>& en
 {
     BroadcastFrames out;
     out.frames.reserve(entities.size() + ghosts.size());
+    static DGS::LogBroadcast logs;
+    const uint64_t now = nowMs();
 
     for (const auto& e : entities)
     {
+        if ((e.state & DGS::STATE_WORLD_OWNED) && DGS::isLog(e.data, e.dataSize) && !logs.due(e.uuid, e.dataSize, now)) continue;
         DGS::Packet p;
         p.pack(e);                       // honours dataSize, tags with PKT_ENTITY_TRANSFER
         // Sealed HERE, once, not once per recipient: the same snapshot goes to everybody, and
@@ -376,11 +394,13 @@ static BroadcastFrames buildBroadcast(const std::vector<DGS::EntityTransfer>& en
                                e.uuid,
                                e.chunkX * csX + e.pos[0],
                                e.chunkY * csY + e.pos[1],
-                               e.chunkZ * csZ + e.pos[2] });
+                               e.chunkZ * csZ + e.pos[2],
+                               (e.state & DGS::STATE_WORLD_OWNED) && DGS::isLog(e.data, e.dataSize) });
     }
 
     for (const auto& [uuid, ghost] : ghosts)
     {
+        if (DGS::isLog(ghost.data, ghost.dataSize) && !logs.due((uint32_t)ghost.uuid, ghost.dataSize, now)) continue;
         DGS::Packet p;
         p.pack(ghost);
         std::vector<uint8_t> wire;
@@ -389,7 +409,8 @@ static BroadcastFrames buildBroadcast(const std::vector<DGS::EntityTransfer>& en
                                (uint32_t)ghost.uuid,
                                ghost.chunkX * csX + ghost.pos[0],
                                ghost.chunkY * csY + ghost.pos[1],
-                               ghost.chunkZ * csZ + ghost.pos[2] });
+                               ghost.chunkZ * csZ + ghost.pos[2],
+                               DGS::isLog(ghost.data, ghost.dataSize) });
     }
     return out;
 }
@@ -505,6 +526,15 @@ static void broadcastPerceived(DGS::UDPSocket& udp, const std::string& addr, int
         auto it = frameOf.find(u);
         if (it == frameOf.end()) continue;
         const auto& f = snapshot.frames[it->second];
+        batch.push_back({ f.bytes.data(), f.bytes.size() });
+        g_bytesTx += f.bytes.size();
+    }
+    // The GROUND does not hide: whoever did not know of the pit behind the wall would fall through nothing.
+    for (const auto& f : snapshot.frames)
+    {
+        if (!f.ground) continue;
+        const double dx = f.gx - obs.g[0], dy = f.gy - obs.g[1], dz = f.gz - obs.g[2];
+        if (radiusM > 0.0f && dx * dx + dy * dy + dz * dz > r2) continue;
         batch.push_back({ f.bytes.data(), f.bytes.size() });
         g_bytesTx += f.bytes.size();
     }
@@ -735,6 +765,7 @@ int main()
     const int VALIDATOR_CONNECT_MS =
         std::atoi(DGS::envOr("VALIDATOR_CONNECT_MS", "500"));
 
+    std::unordered_set<uint32_t> toldValidator;   // world objects THIS validator connection knows (see ACT_RESTORE)
     auto connectToValidator = [&]() -> bool {
         lastValidatorTryMs = nowMs();
         tcp_validator = DGS::TCPSocket();
@@ -745,6 +776,7 @@ int main()
             setsockopt(tcp_validator.getSocketFD(), SOL_SOCKET, SO_RCVTIMEO, &tvVAL, sizeof(tvVAL));
             std::cout << "[ZoneNode] P2: connected to Validator " << validHost << ":" << validPort << std::endl;
             validatorRetryMs = VALIDATOR_RETRY_MS;
+            toldValidator.clear();
             return true;
         }
         validatorRetryMs = std::min(validatorRetryMs * 2, VALIDATOR_RETRY_MAX_MS);
@@ -897,6 +929,8 @@ int main()
     DGS::TCPSocket tcp_persistence;
     bool     persistenceUp = false;
     uint64_t lastPersistMs = 0;
+    DGS::PlayerStatsCounter playerStats;   // play time, distance, pieces: what THIS zone accepted
+    uint64_t lastStatsMs = 0;
     uint64_t lastLinkTryMs = 0;
 
     std::mutex                        linkMtx;
@@ -1023,6 +1057,7 @@ int main()
                 // A client already talking about this entity is newer than anything stored. Restoring
                 // over it would drag a connected player back to their last save.
                 if (lastActiveSeen.count(e.uuid)) { ++skipped; continue; }
+                if (DGS::isLog(e.data, e.dataSize) && DGS::restoreLog(entities, e)) { toldValidator.erase(e.uuid); ++merged; continue; }
 
                 entities.push_back(e);
                 entityOwnedUntil[e.uuid] = nowMs() + lease;
@@ -1271,14 +1306,16 @@ int main()
                     a.action != DGS::ACTION_JOIN &&
                     a.action != DGS::ACTION_SPLIT &&
                     a.action != DGS::ACTION_CONTROL &&
-                    a.action != DGS::ACTION_RELEASE)
+                    a.action != DGS::ACTION_RELEASE &&
+                    a.action != DGS::ACTION_APPEND)
                 {
                     std::cout << "[ZoneNode] ACCION RECHAZADA: verbo " << a.action << " desconocido"
                               << std::endl;
                     statRejected++; continue;
                 }
                 // DROP y PLACE CREAN; REMOVE y MOVE operan sobre algo que ya existe.
-                const bool creates = (a.action == DGS::ACTION_PLACE || a.action == DGS::ACTION_DROP);
+                const bool append  = (a.action == DGS::ACTION_APPEND);
+                const bool creates = append || (a.action == DGS::ACTION_PLACE || a.action == DGS::ACTION_DROP);
 
                 // ⚠️ SOBRE ALGO QUE EXISTE Y QUE ES DEL MUNDO. REMOVE y MOVE llevan un uuid elegido
                 // por quien pide —no hay otra forma de decir cual—, asi que el servidor comprueba
@@ -1381,6 +1418,11 @@ int main()
                     }
                 }
 
+                // A log belongs to everybody who wrote in it: nobody moves it or deletes it whole.
+                if (victim && DGS::isLog(victim->data, victim->dataSize)) { statRejected++; continue; }
+                // And the other way round: what opens a log is APPEND, never a PLACE/DROP with a forged payload.
+                if (creates && !append && DGS::isLog(a.data, a.dataSize)) { statRejected++; continue; }
+
                 // ⚠️ EL UUID LO PONE EL SERVIDOR. Si lo eligiera quien pide, acertar un numero
                 // bastaria para sobrescribir el objeto de otro. Se deriva del sitio y de lo que es,
                 // asi que pedir dos veces lo mismo en el mismo punto no crea gemelos, y el bit alto
@@ -1422,6 +1464,26 @@ int main()
                 if (a.dataSize) std::memcpy(prop.data, a.data, a.dataSize);
                 }
 
+                if (append)
+                {
+                    prop.uuid = 0;   // not an object yet: its log is chosen when it is accepted
+                    const DGS::LogAppend r = DGS::appendToLog(entities, prop, /*dryRun*/ true);
+                    if (r != DGS::LogAppend::Added)
+                    {
+                        // Already written = our answer was lost: say yes again, without asking the rules twice.
+                        DGS::ActionAck ack{};
+                        ack.requestId = a.requestId; ack.action = a.action;
+                        ack.accepted  = r == DGS::LogAppend::AlreadyThere ? 1 : 0;
+                        DGS::Packet pAck; pAck.pack(ack);
+                        std::vector<uint8_t> sealedAck;
+                        DGS::sealForUdp(pAck.getRawData(), pAck.getSize(), sealedAck);
+                        udp_zone_node.sendRaw(clientAddr, clientPort, sealedAck.data(), sealedAck.size());
+                        g_bytesTx += DGS::udpWireSize(pAck.getSize());
+                        if (!ack.accepted) statRejected++;
+                        continue;
+                    }
+                }
+
                 // Sin validador alcanzable no se coloca nada. Es lo contrario del movimiento, y a
                 // proposito: una posicion mal aceptada se corrige sola en el siguiente paquete, un
                 // objeto creado de mas se queda.
@@ -1454,10 +1516,13 @@ int main()
                     hdr.amount = 1.0f;
 
                     const uint16_t hdrN = (uint16_t)sizeof(hdr);
-                    const uint16_t payN = (uint16_t)std::min<size_t>(a.dataSize,
+                    // REMOVE: what is being destroyed, from the zone's OWN copy, so the rules can free its place.
+                    const bool removing = a.action == DGS::ACTION_REMOVE;
+                    const uint8_t* pay  = removing ? prop.data : a.data;
+                    const uint16_t payN = (uint16_t)std::min<size_t>(removing ? prop.dataSize : a.dataSize,
                                               DGS::MAX_ENTITY_DATA - hdrN);
                     std::memcpy(forValidation.data, &hdr, hdrN);
-                    if (payN) std::memcpy(forValidation.data + hdrN, a.data, payN);
+                    if (payN) std::memcpy(forValidation.data + hdrN, pay, payN);
                     forValidation.dataSize = (uint16_t)(hdrN + payN);
                 }
 
@@ -1668,6 +1733,9 @@ int main()
                     }
                 }
 
+                playerStats.seen(e.uuid, (double)e.chunkX * csX + e.pos[0], (double)e.chunkY * csY + e.pos[1],
+                                 (double)e.chunkZ * csZ + e.pos[2], now);
+
                 // ALWAYS update the baseline (fail-open included) with the last accepted state.
                 //
                 // Keep `budgetM` when assigning the struct: resetting it to zero on every accepted packet would
@@ -1835,11 +1903,22 @@ int main()
                                         if (ie->uuid == appliedEntity.uuid) ie = entities.erase(ie);
                                         else ++ie;
                                     lastPosition.erase(appliedEntity.uuid);
+                                    playerStats.removed(it2Actor);
                                     std::cout << "[ZoneNode] ACCION ACEPTADA: destruido uuid="
                                               << appliedEntity.uuid << std::endl;
                                 }
+                                else if (it2Action == DGS::ACTION_APPEND)
+                                {
+                                    uint32_t logId = 0;
+                                    if (DGS::appendToLog(entities, appliedEntity, false, &logId) == DGS::LogAppend::Added)
+                                    {
+                                        toldValidator.insert(logId);
+                                        entityOwnedUntil[logId] = nowMs() + (uint64_t)std::atoi(DGS::envOr("ENTITY_LEASE_MS", "3000"));
+                                    }
+                                }
                                 else
                                 {
+                                    toldValidator.insert(appliedEntity.uuid);
                                     // PLACE crea; MOVE reemplaza al que ya estaba por la version
                                     // movida. Los dos acaban igual: la entidad que el validador
                                     // aprobo, y ninguna otra.
@@ -1847,6 +1926,7 @@ int main()
                                     for (auto& ie : entities)
                                         if (ie.uuid == appliedEntity.uuid) { ie = appliedEntity; replaced = true; break; }
                                     if (!replaced) entities.push_back(appliedEntity);
+                                    if (!replaced && it2Action == DGS::ACTION_PLACE) playerStats.placed(it2Actor);
                                     // Un lease normal, no `now + 0`. El bit es lo que lo mantiene
                                     // vivo y lo que lo hace persistible; el lease solo tiene que no
                                     // nacer caducado, o toda comprobacion de propiedad dice que no.
@@ -1880,6 +1960,40 @@ int main()
             if (validated) { cbState = 0; cbOpenUntil = 0; cbOpenCount = 0; }
         }
 
+        // ── WHAT THE WORLD ALREADY HAD ──────────────────────────────────────────────────────────
+        // The rules module judges against what it has accepted, and that is in ITS memory: after a restart (its own or
+        // ours) it would reject building on yesterday's floor and throw out whoever stands in yesterday's pit.
+        {
+            static uint64_t lastTellMs = 0;
+            if (validated && cbState == 0 && nowMs() - lastTellMs >= 250)
+            {
+                lastTellMs = nowMs();
+                int told = 0;
+                for (const auto& e : entities)
+                {
+                    if (!(e.state & DGS::STATE_WORLD_OWNED) || e.dataSize == 0 || toldValidator.count(e.uuid)) continue;
+                    DGS::ActionHeader hdr{};
+                    hdr.verb = DGS::ACT_RESTORE; hdr.target = e.uuid;
+                    hdr.at[0] = e.chunkX * csX + e.pos[0]; hdr.at[1] = e.chunkY * csY + e.pos[1]; hdr.at[2] = e.chunkZ * csZ + e.pos[2];
+                    DGS::ValidateRequest req{};
+                    req.requestId = reqSeq++;   // never in `pendingValid`: its answer changes nothing
+                    req.ownerZone = (uint32_t)(xMin * 31 + yMin * 17 + zMin);
+                    req.kind      = 1;
+                    req.entity    = e;
+                    const size_t n = std::min<size_t>(e.dataSize, DGS::MAX_ENTITY_DATA - sizeof(hdr));
+                    std::memcpy(req.entity.data, &hdr, sizeof(hdr));
+                    std::memcpy(req.entity.data + sizeof(hdr), e.data, n);
+                    req.entity.dataSize = (uint16_t)(sizeof(hdr) + n);
+                    DGS::Packet pReq; pReq.pack(req);
+                    if (!tcp_validator.send(tcp_validator.getSocketFD(), pReq.getRawData(), pReq.getSize())) break;
+                    g_bytesTx += pReq.getSize();
+                    toldValidator.insert(e.uuid);
+                    if (++told >= 256) break;
+                }
+                if (told) std::cout << "[ZoneNode] told the rules about " << told << " world objects it did not know" << std::endl;
+            }
+        }
+
         // P7 (§3.7): receive from the social node (bans/permissions). The zone only APPLIES.
         {
             uint8_t socBuf[8192];
@@ -1911,7 +2025,9 @@ int main()
             {
                 if (now >= it->second.deadlineMs)
                 {
-                    if (it->second.retries < 2)
+                    // Never an ACTION: the retry asks `kind=0` (movement), whose yes would apply it without its rule.
+                    // Its client asks again.
+                    if (it->second.retries < 2 && !it->second.applyOnAccept)
                     {
                         DGS::ValidateRequest req{};
                         req.requestId  = reqSeq++;
@@ -2297,7 +2413,9 @@ int main()
             uint64_t ghostTTL = (uint64_t)std::atoi(DGS::envOr("GHOST_TTL_MS", "3000"));
             for (auto it = ghostLastSeen.begin(); it != ghostLastSeen.end();)
             {
-                if (now - it->second > ghostTTL)
+                auto g = ghostEntities.find(it->first);
+                const bool log = g != ghostEntities.end() && DGS::isLog(g->second.data, g->second.dataSize);
+                if (now - it->second > (log ? std::max<uint64_t>(ghostTTL, 3 * DGS::LogBroadcast::kRefreshMs) : ghostTTL))
                 {
                     ghostEntities.erase(it->first);
                     it = ghostLastSeen.erase(it);
@@ -2354,6 +2472,28 @@ int main()
                     }
                     if (written > 0)
                         std::cout << "[ZoneNode] persisted " << written << " owned entities" << std::endl;
+                }
+            }
+        }
+
+        // ── PLAYER STATS ────────────────────────────────────────────────────────────────────────
+        // Increments, every ZONE_STATS_MS (0 = off). With no link they wait here and go out later.
+        {
+            static const uint64_t statsEvery = (uint64_t)std::atoi(DGS::envOr("ZONE_STATS_MS", "10000"));
+            const uint64_t now = nowMs();
+            if (statsEvery > 0 && now - lastStatsMs >= statsEvery)
+            {
+                lastStatsMs = now;
+                if (!persistenceUp) spawnLink(/*doRestore*/ false);
+                else if (!playerStats.flush(now, [&](const DGS::PlayerStatsDelta& d) {
+                             DGS::Packet p; p.packPlayerStats(d);
+                             if (!tcp_persistence.send(tcp_persistence.getSocketFD(), p.getRawData(), p.getSize())) return false;
+                             g_bytesTx += p.getSize();
+                             return true;
+                         }))
+                {
+                    persistenceUp = false;
+                    std::cout << "[ZoneNode] persistence link lost while writing player stats" << std::endl;
                 }
             }
         }
@@ -2478,6 +2618,7 @@ int main()
                 for (size_t i = 0; i < snapshot.frames.size(); ++i)
                 {
                     const auto& f = snapshot.frames[i];
+                    if (f.ground) continue;   // sent by distance (broadcastPerceived)
                     if (!pFrameOf.emplace(f.uuid, i).second) continue;   // a ghost shadowing a local entity
                     DGS::PerceiveEntity pe;
                     pe.uuid = f.uuid; pe.g[0] = f.gx; pe.g[1] = f.gy; pe.g[2] = f.gz;

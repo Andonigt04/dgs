@@ -5,7 +5,11 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <cstdint>
+#include <utility>
+#ifndef _WIN32
 #include <netinet/in.h>
+#endif
 
 namespace DGS
 {

@@ -20,16 +20,9 @@
 #include <vector>
 #include <cstring>
 
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/uio.h>
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netdb.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <unistd.h>
-#include <cerrno>
+#include "include/dgs/os_socket.h"   // the sockets of each system (Linux, Windows)
+#include <algorithm>
+#include <filesystem>
 #include <iostream>
 
 namespace DGS
@@ -100,8 +93,10 @@ namespace DGS
 
     UDPSocket::UDPSocket()
     {
-        socketFD = socket(AF_FAMILY, SOCK_DGRAM, 0);
+        os::netStart();
+        socketFD = (int)socket(AF_FAMILY, SOCK_DGRAM, 0);
         if (socketFD < 0) std::cerr << "Failed to create the socket" << std::endl;
+        else os::tuneUdp(socketFD, AF_FAMILY);
     }
 
     UDPSocket::UDPSocket(UDPSocket&& other) noexcept : socketFD(other.socketFD)
@@ -113,7 +108,7 @@ namespace DGS
     {
         if (this != &other)
         {
-            if (socketFD >= 0) close(socketFD);
+            if (socketFD >= 0) os::closeFd(socketFD);
             socketFD = other.socketFD;
             other.socketFD = -1;
         }
@@ -122,14 +117,16 @@ namespace DGS
 
     UDPSocket::~UDPSocket()
     {
-        if (socketFD >= 0) close(socketFD);
+        if (socketFD >= 0) os::closeFd(socketFD);
     }
 
     bool UDPSocket::bind(int port)
     {
         int opt = 1;
-        if (setsockopt(socketFD, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) std::perror("setsockopt SO_REUSEADDR failed");
-        if (setsockopt(socketFD, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt)) < 0) std::perror("setsockopt SO_REUSEPORT failed");
+        if (os::setOpt(socketFD, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) std::perror("setsockopt SO_REUSEADDR failed");
+#ifdef SO_REUSEPORT
+        if (os::setOpt(socketFD, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt)) < 0) std::perror("setsockopt SO_REUSEPORT failed");
+#endif
         
         SocketAddrType addr = newAddress(port);
 
@@ -467,7 +464,7 @@ namespace DGS
             size = n;
         }
 
-        ssize_t sent = sendto(socketFD, data, size, 0, (struct sockaddr*)&destAddr, sizeof(destAddr));
+        ssize_t sent = os::sendToFd(socketFD, data, size, (struct sockaddr*)&destAddr, sizeof(destAddr));
         
         return sent == (ssize_t)size;
     }
@@ -483,7 +480,7 @@ namespace DGS
         destAddr.sin_port = htons(port);
 #endif
         if (!resolveDest(address, destAddr)) return false;
-        const ssize_t sent = sendto(socketFD, data, size, 0,
+        const ssize_t sent = os::sendToFd(socketFD, data, size,
                                     (struct sockaddr*)&destAddr, sizeof(destAddr));
         return sent == (ssize_t)size;
     }
@@ -502,6 +499,13 @@ namespace DGS
 #endif
         if (!resolveDest(address, destAddr)) return 0;
         size_t sent = 0;
+#ifndef __linux__
+        for (const auto& f : frames)   // no `sendmmsg`: only the zone, which runs on Linux, sends in bulk
+        {
+            if (os::sendToFd(socketFD, f.first, f.second, (struct sockaddr*)&destAddr, sizeof(destAddr)) != (ssize_t)f.second) break;
+            ++sent;
+        }
+#else
         constexpr size_t kBatch = 64;
         mmsghdr msgs[kBatch];
         iovec   iov[kBatch];
@@ -523,6 +527,7 @@ namespace DGS
             sent += (size_t)r;
             if ((size_t)r < n) break;   // the kernel took fewer (buffer full): the rest is dropped, like UDP
         }
+#endif
         return sent;
     }
 
@@ -546,7 +551,7 @@ namespace DGS
         SocketAddrType fromAddr{};
         socklen_t fromLen = sizeof(fromAddr);
 
-        int bytesRecived = recvfrom(socketFD, buffer, size, 0, (struct sockaddr*)&fromAddr, &fromLen);
+        int bytesRecived = (int)os::recvFromFd(socketFD, buffer, size, (struct sockaddr*)&fromAddr, &fromLen);
 
         if (bytesRecived > 0 && udpEnabled())
         {
@@ -707,8 +712,7 @@ namespace DGS
     /// explicit `poll` outside the lock gives the caller the same blocking API with none of that.
     static void setNonBlocking(int fd)
     {
-        const int f = ::fcntl(fd, F_GETFL, 0);
-        if (f >= 0) ::fcntl(fd, F_SETFL, f | O_NONBLOCK);
+        os::setNonBlocking(fd, true);
     }
 
     /// INSURANCE: the latency fix is the one-write framing in `send` (measured, `TCP_NODELAY` adds
@@ -720,7 +724,7 @@ namespace DGS
     static void setNoDelay(int fd)
     {
         int one = 1;
-        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        os::setOpt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     }
 
     /// The deadline the CALLER configured, as a poll timeout.
@@ -731,17 +735,14 @@ namespace DGS
     /// again). So the value is read back and honoured here instead. 0 means "no timeout" -> block.
     static int soTimeoutMs(int fd, int which)
     {
-        timeval tv{};
-        socklen_t len = sizeof(tv);
-        if (::getsockopt(fd, SOL_SOCKET, which, &tv, &len) != 0) return -1;
-        const long ms = (long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
-        return ms > 0 ? (int)ms : -1;
+        return os::timeoutMs(fd, which);
     }
 
     static bool waitFd(int fd, short events, int timeoutMs)
     {
-        pollfd p{ fd, events, 0 };
-        return ::poll(&p, 1, timeoutMs) > 0;
+        pollfd p{};
+        p.fd = fd; p.events = events;
+        return os::pollFd(&p, timeoutMs) > 0;
     }
 
     /// A HANDSHAKE WITH A DEADLINE, for the same reason `connectWithDeadline` exists.
@@ -844,9 +845,10 @@ namespace DGS
         for (const auto& f : files)
         {
             if (f.empty()) continue;   // a player-facing context uses only cert+key, or only the CA
-            struct stat st{};
-            if (::stat(f.c_str(), &st) != 0) return 0;
-            sum += (long long)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+            std::error_code ec;
+            const auto when = std::filesystem::last_write_time(f, ec);
+            if (ec) return 0;
+            sum += (long long)std::chrono::duration_cast<std::chrono::nanoseconds>(when.time_since_epoch()).count();
         }
         return sum;
     }
@@ -932,7 +934,7 @@ namespace DGS
             m_conn.erase(it);
         }
         // ⚠️ The caller must not be doing I/O on this descriptor from another thread. That is not a new
-        // rule introduced by the locks: `closeClient` also calls `close(fd)`, and reading from a
+        // rule introduced by the locks: `closeClient` also calls `os::closeFd(fd)`, and reading from a
         // descriptor another thread has just closed is a use-after-close with or without TLS.
         freeConn(c);
     }
@@ -969,7 +971,8 @@ namespace DGS
 
     TCPSocket::TCPSocket()
     {
-        socketFD = socket(AF_FAMILY, SOCK_STREAM, 0);
+        os::netStart();
+        socketFD = (int)socket(AF_FAMILY, SOCK_STREAM, 0);
         if (socketFD < 0) std::cerr << "Failed to create the socket" << std::endl;
     }
 
@@ -992,7 +995,7 @@ namespace DGS
             for (auto& kv : m_conn) freeConn(kv.second);
             m_conn.clear();
             if (m_ctx) SSL_CTX_free((SSL_CTX*)m_ctx);
-            if (socketFD >= 0) close(socketFD);
+            if (socketFD >= 0) os::closeFd(socketFD);
             socketFD = other.socketFD;
             other.socketFD = -1;
             m_ctx = other.m_ctx; other.m_ctx = nullptr; m_ctxStamp = other.m_ctxStamp;
@@ -1008,14 +1011,15 @@ namespace DGS
         for (auto& kv : m_conn) freeConn(kv.second);
         m_conn.clear();
         if (m_ctx) SSL_CTX_free((SSL_CTX*)m_ctx);
-        if (socketFD >= 0) close(socketFD);
+        if (socketFD >= 0) os::closeFd(socketFD);
     }
 
     bool TCPSocket::listen(int port)
     {
         int opt = 1;
-        if (setsockopt(socketFD, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) std::perror("setsockopt SO_REUSEADDR failed");
+        if (os::setOpt(socketFD, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) std::perror("setsockopt SO_REUSEADDR failed");
 
+        os::tuneListen(socketFD, AF_FAMILY);
         SocketAddrType addr = newAddress(port);
 
         if (::bind(socketFD, (struct sockaddr*)&addr, sizeof(addr)) < 0)
@@ -1047,7 +1051,7 @@ namespace DGS
         SocketAddrType clientAddr;
         socklen_t addrLen = sizeof(clientAddr);
 
-        int clientFD = ::accept(socketFD, (struct sockaddr*)&clientAddr, &addrLen);
+        int clientFD = (int)::accept(socketFD, (struct sockaddr*)&clientAddr, &addrLen);
         if (clientFD < 0) { std::perror("[TCPSocket] accept failed"); return clientFD; }
         setNoDelay(clientFD);
 
@@ -1062,7 +1066,7 @@ namespace DGS
                 // handed to the node, which would otherwise read an empty stream and call it a hangup.
                 tlsReport("handshake (accept)");
                 if (ssl) SSL_free(ssl);
-                close(clientFD);
+                os::closeFd(clientFD);
                 return -1;
             }
             Conn* c = (Conn*)linkFor(clientFD, /*create*/ true);
@@ -1078,7 +1082,7 @@ namespace DGS
     {
         SocketAddrType clientAddr;
         socklen_t addrLen = sizeof(clientAddr);
-        const int fd = ::accept(socketFD, (struct sockaddr*)&clientAddr, &addrLen);
+        const int fd = (int)::accept(socketFD, (struct sockaddr*)&clientAddr, &addrLen);
         if (fd >= 0) setNoDelay(fd);
         return fd;
     }
@@ -1144,27 +1148,27 @@ namespace DGS
     {
         if (timeoutMs <= 0) return ::connect(fd, sa, slen) == 0 ? 0 : -1;
 
-        const int flags = ::fcntl(fd, F_GETFL, 0);
-        if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
-            return ::connect(fd, sa, slen) == 0 ? 0 : -1;   // without fcntl no deadline is possible
+        if (!os::setNonBlocking(fd, true))
+            return ::connect(fd, sa, slen) == 0 ? 0 : -1;   // without it no deadline is possible
 
         int result = -1;
         if (::connect(fd, sa, slen) == 0)
             result = 0;                                      // loopback usually connects immediately
-        else if (errno == EINPROGRESS)
+        else if (os::connecting(os::lastError()))
         {
-            pollfd pfd{ fd, POLLOUT, 0 };
-            if (::poll(&pfd, 1, timeoutMs) > 0)
+            pollfd pfd{};
+            pfd.fd = fd; pfd.events = POLLOUT;
+            if (os::pollFd(&pfd, timeoutMs) > 0)
             {
                 // POLLOUT only says the attempt FINISHED, not that it succeeded: the real error is in
                 // SO_ERROR.
                 int err = 0; socklen_t elen = sizeof(err);
-                if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0)
+                if (os::getOpt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0)
                     result = 0;
             }
         }
 
-        ::fcntl(fd, F_SETFL, flags);
+        os::setNonBlocking(fd, false);   // always blocking on the way in: the socket has just been made
         return result;
     }
 
@@ -1318,7 +1322,7 @@ namespace DGS
         {
             if (ok) break;
             const ResolvedAddr* a = &ra;
-            const int fd = ::socket(a->family, a->socktype, a->protocol);
+            const int fd = (int)::socket(a->family, a->socktype, a->protocol);
             if (fd < 0) continue;
             if (connectWithDeadline(fd, (const sockaddr*)&a->addr, a->len, remaining()) == 0)
             {
@@ -1327,7 +1331,7 @@ namespace DGS
                 // socket, and closing it here would leave a "successful" connection on a dead fd.
                 // `dropTls` goes with the `close`: the per-connection state is keyed by descriptor, and
                 // leaving the old one behind both leaks it and hands a REUSED number a stale entry.
-                if (socketFD >= 0 && socketFD != fd) { dropTls(socketFD); close(socketFD); }
+                if (socketFD >= 0 && socketFD != fd) { dropTls(socketFD); os::closeFd(socketFD); }
                 socketFD = fd;
                 setNoDelay(fd);
                 ok = true;
@@ -1354,10 +1358,10 @@ namespace DGS
                             c->ssl = ssl;
                         }
                     }
-                    if (!ok) { close(fd); socketFD = -1; }
+                    if (!ok) { os::closeFd(fd); socketFD = -1; }
                 }
             }
-            else close(fd);
+            else os::closeFd(fd);
         }
         if (!ok) std::cerr << "[TCPSocket] connect failed to " << address << ":" << port << std::endl;
         return ok;
@@ -1381,7 +1385,7 @@ namespace DGS
         {
             if (!ssl)
             {
-                const ssize_t w = ::send(fd, p + done, n - done, 0);
+                const ssize_t w = os::sendFd(fd, p + done, n - done);
                 if (w <= 0) return false;
                 done += (size_t)w;
                 continue;
@@ -1411,23 +1415,22 @@ namespace DGS
     /// and getting the resume wrong would put the length prefix on the wire twice — a desynchronised
     /// stream, which is the failure `receive` carries its longest comment about. So the leftover is
     /// advanced across the vectors rather than assumed away.
-    static bool writevAll(int fd, iovec* iov, int n)
+    static bool writevAll(int fd, os::IoVec* iov, int n)
     {
         while (n > 0)
         {
-            const ssize_t w = ::writev(fd, iov, n);
+            const ssize_t w = os::writeV(fd, iov, n);
             if (w <= 0) return false;
 
             size_t left = (size_t)w;
-            while (n > 0 && left >= iov[0].iov_len)
+            while (n > 0 && left >= os::ioLen(iov[0]))
             {
-                left -= iov[0].iov_len;
+                left -= os::ioLen(iov[0]);
                 ++iov; --n;
             }
             if (n > 0 && left > 0)
             {
-                iov[0].iov_base = (uint8_t*)iov[0].iov_base + left;
-                iov[0].iov_len -= left;
+                os::ioSkip(iov[0], left);
             }
         }
         return true;
@@ -1451,9 +1454,7 @@ namespace DGS
         // See docs/history/2026-09-07-nagle-two-writes.md
         if (!c->ssl)
         {
-            iovec iov[2];
-            iov[0].iov_base = (void*)&len;  iov[0].iov_len = 4;
-            iov[1].iov_base = (void*)data;  iov[1].iov_len = size;
+            os::IoVec iov[2] = { os::ioVec(&len, 4), os::ioVec(data, size) };
             return writevAll(fd, iov, size ? 2 : 1);
         }
 
@@ -1473,7 +1474,7 @@ namespace DGS
         {
             if (!ssl)
             {
-                const ssize_t r = ::recv(fd, static_cast<char*>(buf) + got, n - got, 0);
+                const ssize_t r = os::recvFd(fd, static_cast<char*>(buf) + got, n - got);
                 if (r <= 0) return r;
                 got += (size_t)r;
                 continue;
@@ -1513,10 +1514,10 @@ namespace DGS
         SSL* const ssl = c ? c->ssl : nullptr;
         if (!ssl)
         {
-            const ssize_t r = ::recv(fd, buffer, size, MSG_DONTWAIT);
+            const ssize_t r = os::recvNow(fd, buffer, size);
             if (r > 0) return (int)r;
             if (r == 0) return 0;
-            return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? -1 : 0;
+            return os::wouldBlock(os::lastError()) ? -1 : 0;
         }
         // The descriptor is non-blocking after the handshake, so SSL_read returns at once.
         std::lock_guard<std::mutex> g(c->io);
@@ -1597,6 +1598,6 @@ namespace DGS
     void TCPSocket::closeClient(int fd)
     {
         dropTls(fd);
-        close(fd);
+        os::closeFd(fd);
     }
 };

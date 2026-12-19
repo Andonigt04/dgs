@@ -1,13 +1,11 @@
 #include "include/dgs/client.h"
+#include "include/dgs/os_socket.h"   // + TCP_INFO en Linux: el RTT que mide el kernel (ver Client::stats)
 
 #include <chrono>
 #include <cmath>
 #include <httplib.h>
 #include <iostream>
 #include <cstring>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>   // TCP_INFO: el RTT que mide el kernel (ver Client::stats)
 #include <algorithm>
 
 namespace DGS
@@ -174,8 +172,7 @@ namespace DGS
             return false;
         }
 
-        struct timeval tv { 3, 0 };
-        setsockopt(m_tcp.getSocketFD(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        os::setTimeoutMs(m_tcp.getSocketFD(), SO_RCVTIMEO, 3000);
 
         // THE PROBE IS NOT A REQUIREMENT: chunk (0,0,0) is not where the player is. A transport failure (no
         // answer at all) is fatal here; "nobody covers chunk 0" is not this function's business — callers
@@ -217,8 +214,7 @@ namespace DGS
         }
         if (m_socialUp)
         {
-            struct timeval stv { 0, 200000 };
-            setsockopt(m_social.getSocketFD(), SOL_SOCKET, SO_RCVTIMEO, &stv, sizeof(stv));
+            os::setTimeoutMs(m_social.getSocketFD(), SO_RCVTIMEO, 200);
             std::cout << "[Client] chat via social node " << m_socialHost << ":" << m_socialPort
                       << std::endl;
         }
@@ -228,8 +224,7 @@ namespace DGS
 
         // The zone answers on the socket we send from, so it needs a deadline for the same reason the
         // TCP one does: the loop has to come up for air and notice `m_running` went false.
-        { struct timeval utv { 0, 200000 };
-          setsockopt(m_udp.getSocketFD(), SOL_SOCKET, SO_RCVTIMEO, &utv, sizeof(utv)); }
+        os::setTimeoutMs(m_udp.getSocketFD(), SO_RCVTIMEO, 200);
 
         m_running = true;
         m_recvThread = std::thread(&Client::recvLoop, this);
@@ -516,23 +511,55 @@ namespace DGS
         if (m_social.send(m_social.getSocketFD(), p.getRawData(), p.getSize())) m_txBytes += p.getSize();
     }
 
-    /// Reads the chat the social node fans out. Its own thread for the same reason the world has one:
-    /// three sockets that block independently, and a quiet one must not hold up a busy one.
+    uint32_t Client::sendSocialRequest(Social::Request r)
+    {
+        if (!m_socialUp) return 0;
+        r.reqId = ++m_socialReqId;
+        r.actor = 0;   // a player speaks for itself: the node takes WHO from the ticket, never from here
+        Packet p; Social::packRequest(p, r);
+        if (!m_social.send(m_social.getSocketFD(), p.getRawData(), p.getSize())) return 0;
+        m_txBytes += p.getSize();
+        return r.reqId;
+    }
+
+    std::vector<Packet> Client::pollSocial()
+    {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        return std::move(m_incomingSocial);
+    }
+
+    /// Reads what the social node sends: chat, and this player's corner of the social plane. Its own
+    /// thread for the same reason the world has one: three sockets that block independently, and a
+    /// quiet one must not hold up a busy one.
     void Client::socialLoop()
     {
-        uint8_t buf[8192];
+        // A WHOLE FRAME: a contract is larger than 8 KB, and `receive` drops what does not fit.
+        std::vector<uint8_t> buf(MAX_PACKET_SIZE);
         while (m_running)
         {
-            const int bytes = m_social.receive(m_social.getSocketFD(), buf, sizeof(buf));
+            const int bytes = m_social.receive(m_social.getSocketFD(), buf.data(), buf.size());
             if (bytes > 0) m_rxBytes += (uint64_t)bytes;
             if (bytes <= 0) continue;   // the 200 ms deadline, or the node hung up
 
             Packet p;
-            p.setBuffer(buf, (size_t)bytes);
-            if (p.getType() != PKT_CHAT) continue;   // guild/party deltas are not this client's business
-
-            std::lock_guard<std::mutex> lk(m_mtx);
-            m_incomingChats.push_back(p.unpackChatMessage());
+            p.setBuffer(buf.data(), (size_t)bytes);
+            if (p.getType() == PKT_CHAT)
+            {
+                std::lock_guard<std::mutex> lk(m_mtx);
+                m_incomingChats.push_back(p.unpackChatMessage());
+                continue;
+            }
+            switch (p.getType())
+            {
+                case PKT_SOCIAL_REPLY: case PKT_SOCIAL_NOTICE: case PKT_SOCIAL_DELTA:
+                case PKT_GUILD_INFO: case PKT_LAW_CONTRACT: case PKT_LAW_TEMPLATE:
+                {
+                    std::lock_guard<std::mutex> lk(m_mtx);
+                    if (m_incomingSocial.size() < 4096) m_incomingSocial.push_back(std::move(p));
+                    break;
+                }
+                default: break;   // bans/permissions: the zone's business, not this client's
+            }
         }
     }
 

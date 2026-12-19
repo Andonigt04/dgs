@@ -95,6 +95,13 @@ node (the one holding the *lease*), and its neighbours project it as a ghost in 
   bounded queue (`pollEntities`, `pollGhosts`); the zone echoes your own entity back ([history](docs/history/2026-09-07-client-never-read-udp.md)).
 - **Chat by audience** — `LOCAL` by the zone (interest radius, ban list), `GUILD` by the social node to
   members only, `TRADE`/`GLOBAL` by the social node; nothing on the head ([history](docs/history/2026-09-07-chat-channels.md)).
+- **Players ask, the social node decides** — friends (ask/accept/decline/remove), guilds (create, invite,
+  ranks, kick, leave) and **the Law**: contracts between players, guilds and factions (a faction signs
+  only through a node), with clauses that each carry their penalty and reward, signatures, a duration and
+  a record that only grows (breaches, fulfilments). An alliance is a contract. The Law records; the game
+  decides consequences. Templates are game data or written by guilds/players
+  (`include/dgs/social_graph.h`, `include/dgs/law.h`). Each player is sent only its own corner of the
+  plane ([history](docs/history/2026-12-18-social-graph-leak.md)).
 - **Social state persists** — guilds with rank, friendships, bans and permissions stored and restored;
   state replayed to every subscriber; no subscribers until loaded (`SOCIAL_RESTORE_MS`) ([history](docs/history/2026-09-04-bans-survive-restart.md)).
 - **Zones persist and restore** — the owner writes every `ZONE_PERSIST_MS` (10 s) what it holds the lease on,
@@ -115,7 +122,7 @@ node (the one holding the *lease*), and its neighbours project it as a ghost in 
 | `zone_node` | TCP + UDP | UDP 24425 (node TCP is local/ephemeral in current setup) | Entity simulation/leases, ghosts, handoffs, observer feed, zone broadcast |
 | `validador_node` | UDP + TCP | UDP 24427 · TCP 24428 | Movement/action validation arbiter; forwards accepted state to persistence |
 | `persistance_node` | TCP | 24429 | MongoDB entity state (upsert/read-back/range), async CSV log, social state persistence |
-| `social_node` | TCP | node 24430 · players 24440 | Non-spatial plane: guilds/friends/bans/permissions/chat |
+| `social_node` | TCP | node 24430 · players 24440 | Non-spatial plane: guilds/friends/bans/permissions/chat, contracts (the Law) |
 | `world_node` | TCP | node 24431 · players 24441 | World clock and world description (`WorldInfo`) for zones/clients |
 | `login_node` | HTTPS | 24443 | Accounts (scrypt), throttling, session/ticket issuance, world/group key bootstrap |
 | `DGS::Client` (`src/client.cpp`, library) | HTTPS + TCP + UDP | — | Game-side client: login, zone discovery, UDP state, chat, actions, polling |
@@ -723,7 +730,7 @@ distance, which `net_degraded` verifies with a flood of 20 jumps of 100 m at 1 m
 | `SOCIAL_RESTORE_MS` | `2000` | social_node (deadline for the restore answer) |
 | `DGS_CLUSTER_SECRET` | _(unset = ports open)_ | every node (shared secret for node authentication) |
 | `DGS_TLS_CERT` / `DGS_TLS_KEY` / `DGS_TLS_CA` | _(unset = plain TCP)_ | every node (mutual TLS; all three or none) |
-| `PLAYER_PORT` / `SOCIAL_PLAYER_PORT` / `WORLD_PLAYER_PORT` | 24434 / 24440 / 24441 (0 = off) | head / social_node / world_node: the **player port** (`include/dgs/player_listener.h`) — server-authenticated TLS, handshakes off the event loop, and a fixed packet list (head: zone query + zone list; social: chat; world: time request). Node packets there are ignored even with the cluster secret. Game clients connect HERE; the node ports are DGS-only |
+| `PLAYER_PORT` / `SOCIAL_PLAYER_PORT` / `WORLD_PLAYER_PORT` | 24434 / 24440 / 24441 (0 = off) | head / social_node / world_node: the **player port** (`include/dgs/player_listener.h`) — server-authenticated TLS, handshakes off the event loop, and a fixed packet list (head: zone query + zone list; social: chat + social requests; world: time request). Node packets there are ignored even with the cluster secret. Game clients connect HERE; the node ports are DGS-only |
 | `DGS_PLAYER_TLS_CERT` / `DGS_PLAYER_TLS_KEY` | _(unset = the node's `DGS_TLS_CERT/KEY`)_ | the certificate a player port presents — one for the PUBLIC name players dial (clients check the name) |
 | `DGS_PLAYER_TLS_CA` | _(unset = `DGS_TLS_CA`)_ | game client: the CA it verifies the nodes' player ports against (it presents no certificate) |
 | `PLAYER_HANDSHAKE_MS` / `PLAYER_HANDSHAKES` | 2000 / 64 | player port: deadline per TLS handshake, and how many may run at once (beyond that a new connection is closed) |

@@ -172,6 +172,23 @@ namespace DGS
             return r;
         }
 
+        /// One player's increments, zone -> persistence (PKT_PLAYER_STATS).
+        void packPlayerStats(const PlayerStatsDelta& d)
+        {
+            clear();
+            write<PacketType>(PKT_PLAYER_STATS);
+            write<uint32_t>(d.uuid);   write<uint32_t>(d.playMs); write<double>(d.distanceM);
+            write<uint32_t>(d.placed); write<uint32_t>(d.removed);
+        }
+        PlayerStatsDelta unpackPlayerStats()
+        {
+            readPos = 1;
+            PlayerStatsDelta d{};
+            d.uuid   = read<uint32_t>(); d.playMs  = read<uint32_t>(); d.distanceM = read<double>();
+            d.placed = read<uint32_t>(); d.removed = read<uint32_t>();
+            return d;
+        }
+
         EntityTransfer unpackEntityTransfer();
         /// Non-throwing decode for anything reading from the network. @return false if the buffer is
         /// not a well-formed PKT_ENTITY_TRANSFER (wrong type, truncated, or a lying `dataSize`).

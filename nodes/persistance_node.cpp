@@ -5,6 +5,8 @@
 #include "include/dgs/auth.h"
 #include "include/dgs/logger.h"
 #include "include/dgs/types.h"
+#include "include/dgs/law.h"
+#include "include/dgs/social_graph.h"
 #include <csignal>
 
 #include <mongocxx/client.hpp>
@@ -19,6 +21,7 @@
 #include <bsoncxx/builder/stream/document.hpp>
 #include <bsoncxx/types.hpp>
 #include <vector>
+#include <cmath>
 #include <cstring>
 #include <ctime>
 
@@ -84,6 +87,24 @@ void storeEntity(mongocxx::collection& col, const DGS::EntityTransfer& e)
     mongocxx::options::update opts{};
     opts.upsert(true);
     col.update_one(filter.view(), update.view(), opts);
+}
+
+// WHAT EACH PLAYER HAS DONE, one document per player, ADDED to (`$inc`): several zones write the same
+// player and none of them knows the total. This is GAME data; purchases and DLC are not here nor in this
+// database (survival-api keeps those). The website and the launcher only READ this collection.
+static void storePlayerStats(mongocxx::database& db, const DGS::PlayerStatsDelta& d)
+{
+    using namespace bsoncxx::builder::stream;
+    const int64_t now = (int64_t)nowMs();
+    document filter{}; filter << "uuid" << (int32_t)d.uuid;
+    document update{};
+    update << "$inc" << open_document
+                     << "playMs"    << (int64_t)d.playMs << "distanceM" << d.distanceM
+                     << "placed"    << (int64_t)d.placed << "removed"   << (int64_t)d.removed << close_document
+           << "$max" << open_document << "lastSeenMs" << now << close_document
+           << "$setOnInsert" << open_document << "firstSeenMs" << now << close_document;
+    mongocxx::options::update up{}; up.upsert(true);
+    db["player_stats"].update_one(filter.view(), update.view(), up);
 }
 
 /// One stored document -> one EntityTransfer. Shared by the by-uuid read and the by-range one, so the
@@ -287,6 +308,55 @@ static void storeAccount(mongocxx::database& db, const DGS::AccountAction& a)
     col.update_one(filter.view(), set.view(), up);
 }
 
+// ── GUILD NAMES AND THE LAW ─────────────────────────────────────────────────────────────────────
+// A contract is stored WHOLE, as the bytes of its own packet (plus its id and state to query by): it
+// is one fact — terms, signatures and record together — and it comes back exactly as it was signed.
+// Upserted by id, so every change to it is one write and two cannot race into a lost update.
+static void storeBlob(mongocxx::database& db, const char* collection, int64_t id, int32_t state,
+                      const DGS::Packet& p)
+{
+    using bsoncxx::builder::stream::document;
+    document filter{}; filter << "id" << id;
+    bsoncxx::types::b_binary bin{ bsoncxx::binary_sub_type::k_binary, (uint32_t)p.getSize(), p.getRawData() };
+    document set{}; set << "$set" << bsoncxx::builder::stream::open_document
+                        << "id" << id << "state" << state << "bytes" << bin
+                        << "updatedAtMs" << (int64_t)nowMs()
+                        << bsoncxx::builder::stream::close_document;
+    mongocxx::options::update up{}; up.upsert(true);
+    db[collection].update_one(filter.view(), set.view(), up);
+}
+
+static void storeLaw(mongocxx::database& db, const DGS::Packet& p)
+{
+    using bsoncxx::builder::stream::document;
+    if (p.getType() == DGS::PKT_LAW_CONTRACT)
+    {
+        DGS::Law::Contract c;
+        if (!DGS::Law::unpackContract(p, c)) throw std::runtime_error("malformed contract");
+        storeBlob(db, "law_contracts", (int64_t)c.id, (int32_t)c.state, p);
+    }
+    else if (p.getType() == DGS::PKT_LAW_TEMPLATE)
+    {
+        DGS::Law::Template t;
+        if (!DGS::Law::unpackTemplate(p, t)) throw std::runtime_error("malformed template");
+        if (t.deleted) { document f{}; f << "id" << (int64_t)t.id; db["law_templates"].delete_one(f.view()); }
+        else storeBlob(db, "law_templates", (int64_t)t.id, 0, p);
+    }
+    else if (p.getType() == DGS::PKT_GUILD_INFO)
+    {
+        DGS::Social::GuildInfo g;
+        if (!DGS::Social::unpackGuildInfo(p, g)) throw std::runtime_error("malformed guild info");
+        document f{}; f << "guildId" << (int32_t)g.id;
+        if (g.deleted) { db["guilds"].delete_one(f.view()); return; }
+        document set{}; set << "$set" << bsoncxx::builder::stream::open_document
+                            << "guildId" << (int32_t)g.id << "name" << g.name
+                            << "updatedAtMs" << (int64_t)nowMs()
+                            << bsoncxx::builder::stream::close_document;
+        mongocxx::options::update up{}; up.upsert(true);
+        db["guilds"].update_one(f.view(), set.view(), up);
+    }
+}
+
 /// The whole durable social plane, as the packets that rebuild it.
 static void answerSocialQuery(mongocxx::database& db, DGS::TCPSocket& sock, int fd, uint32_t hardCap)
 {
@@ -328,6 +398,26 @@ static void answerSocialQuery(mongocxx::database& db, DGS::TCPSocket& sock, int 
         d.kind = DGS::SOCIAL_FRIEND_ADD;
         DGS::Packet p; p.pack(d); push(p);
     }
+
+    for (auto&& doc : db["guilds"].find({}))
+    {
+        if (sent + 1 > hardCap) break;
+        DGS::Social::GuildInfo g;
+        g.id = (uint32_t)num(doc, "guildId");
+        auto n = doc.find("name");
+        if (n != doc.end() && n->type() == bsoncxx::type::k_string) g.name = std::string(n->get_string().value);
+        DGS::Packet p; DGS::Social::packGuildInfo(p, g); push(p);
+    }
+    // Contracts and templates come back as the very packets that were stored.
+    for (const char* col : { "law_templates", "law_contracts" })
+        for (auto&& doc : db[col].find({}))
+        {
+            if (sent + 1 > hardCap) break;
+            auto b = doc.find("bytes");
+            if (b == doc.end() || b->type() != bsoncxx::type::k_binary) continue;
+            const auto bin = b->get_binary();
+            DGS::Packet p; p.setBuffer(bin.bytes, bin.size); push(p);
+        }
 
     const int64_t now = (int64_t)nowMs();
     for (auto&& doc : db["accounts"].find({}))
@@ -420,6 +510,14 @@ int main()
         db["accounts"].create_index(bsoncxx::builder::stream::document{}
                                     << "uuid" << 1
                                     << bsoncxx::builder::stream::finalize, uniq2);
+        db["player_stats"].create_index(bsoncxx::builder::stream::document{}
+                                        << "uuid" << 1 << bsoncxx::builder::stream::finalize, uniq2);
+        db["guilds"].create_index(bsoncxx::builder::stream::document{}
+                                  << "guildId" << 1 << bsoncxx::builder::stream::finalize, uniq2);
+        db["law_contracts"].create_index(bsoncxx::builder::stream::document{}
+                                         << "id" << 1 << bsoncxx::builder::stream::finalize, uniq2);
+        db["law_templates"].create_index(bsoncxx::builder::stream::document{}
+                                         << "id" << 1 << bsoncxx::builder::stream::finalize, uniq2);
         std::cout << "[Persistence] social indexes ready" << std::endl;
     } catch (const std::exception& ex) {
         std::cerr << "[Persistence] could not create the uuid index (" << ex.what()
@@ -563,6 +661,27 @@ int main()
                                       << " target=" << a.targetUuid << std::endl;
                         } catch (const std::exception& ex) {
                             std::cerr << "[Persistence] FAILED to store account action: " << ex.what() << std::endl;
+                        }
+                        return;
+                    }
+                    if (p.getType() == DGS::PKT_LAW_CONTRACT || p.getType() == DGS::PKT_LAW_TEMPLATE ||
+                        p.getType() == DGS::PKT_GUILD_INFO)
+                    {
+                        try { storeLaw(db, p); }
+                        catch (const std::exception& ex) {
+                            std::cerr << "[Persistence] FAILED to store law/guild record: " << ex.what() << std::endl;
+                        }
+                        return;
+                    }
+                    if (p.getType() == DGS::PKT_PLAYER_STATS)
+                    {
+                        try {
+                            const DGS::PlayerStatsDelta d = p.unpackPlayerStats();
+                            // NaN/inf or negative would poison the total for ever: $inc has no way back.
+                            if (!std::isfinite(d.distanceM) || d.distanceM < 0.0) return;
+                            storePlayerStats(db, d);
+                        } catch (const std::exception& ex) {
+                            std::cerr << "[Persistence] FAILED to store player stats: " << ex.what() << std::endl;
                         }
                         return;
                     }

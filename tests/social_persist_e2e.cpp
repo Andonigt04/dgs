@@ -18,6 +18,8 @@
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 #include "include/dgs/network.h"
 #include "include/dgs/packet.h"
+#include "include/dgs/law.h"
+#include "include/dgs/social_graph.h"
 
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -35,8 +37,9 @@
 #include <vector>
 
 static int g_pass = 0, g_fail = 0;
-static void check(bool ok, const char* msg)
+static void check(bool ok, const std::string& m)
 {
+    const char* msg = m.c_str();
     if (ok) { ++g_pass; std::printf("  [ok]   %s\n", msg); }
     else    { ++g_fail; std::printf("  [FAIL] %s\n", msg); }
     std::fflush(stdout);
@@ -107,6 +110,9 @@ struct Heard
 {
     std::map<uint32_t, uint32_t> bans;        // uuid → durationS (0 = permanent)
     std::map<uint32_t, int>      guildRank;   // uuid → rank
+    std::map<std::string, int>   contractState;   // title → Law state
+    std::map<std::string, size_t> contractRecords; // title → records
+    std::map<uint32_t, std::string> guildNames;
     int packets = 0;
 };
 
@@ -115,11 +121,12 @@ static Heard listen(DGS::TCPSocket& s, int ms)
     Heard h;
     { timeval tv{}; tv.tv_usec = 100000;
       setsockopt(s.getSocketFD(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)); }
-    uint8_t buf[8192];
+    std::vector<uint8_t> bufv(DGS::MAX_PACKET_SIZE);
+    uint8_t* buf = bufv.data();
     const uint64_t until = nowMs() + (uint64_t)ms;
     while (nowMs() < until)
     {
-        const int n = s.receive(s.getSocketFD(), buf, sizeof(buf));
+        const int n = s.receive(s.getSocketFD(), buf, bufv.size());
         if (n <= 0) continue;
         ++h.packets;
         DGS::Packet p; p.setBuffer(buf, (size_t)n);
@@ -130,6 +137,12 @@ static Heard listen(DGS::TCPSocket& s, int ms)
             } else if (p.getType() == DGS::PKT_SOCIAL_DELTA) {
                 const DGS::SocialDelta d = p.unpackSocialDelta();
                 if (d.kind == DGS::SOCIAL_GUILD_RANK) h.guildRank[d.targetUuid] = (int)d.rank;
+            } else if (p.getType() == DGS::PKT_LAW_CONTRACT) {
+                DGS::Law::Contract c;
+                if (DGS::Law::unpackContract(p, c)) { h.contractState[c.title] = c.state; h.contractRecords[c.title] = c.records.size(); }
+            } else if (p.getType() == DGS::PKT_GUILD_INFO) {
+                DGS::Social::GuildInfo g;
+                if (DGS::Social::unpackGuildInfo(p, g)) h.guildNames[g.id] = g.name;
             }
         } catch (const std::exception&) { /* malformed: ignore */ }
     }
@@ -199,6 +212,46 @@ int main(int argc, char** argv)
         DGS::Packet pr; pr.pack(rank);
         writer.send(writer.getSocketFD(), pr.getRawData(), pr.getSize());
     }
+    // THE LAW AND GUILD NAMES, through the real persistence node into Mongo. Names unique per run: the
+    // test database is not dropped between runs, and a guild name (or a member's one guild) persists.
+    const std::string run = std::to_string(nowMs() % 100000000);
+    const std::string guildName = "g" + run, pactTitle = "Pacto " + run;
+    const uint32_t founder = 800000 + (uint32_t)(nowMs() % 100000);
+    uint64_t pact = 0;
+    {
+        auto ask = [&](DGS::Social::Request r) {
+            static uint32_t id = 0; r.reqId = ++id;
+            DGS::Packet p; DGS::Social::packRequest(p, r);
+            writer.send(writer.getSocketFD(), p.getRawData(), p.getSize());
+            DGS::Social::Reply rep; rep.error = "(no reply)";
+            timeval tv{}; tv.tv_usec = 100000; setsockopt(writer.getSocketFD(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+            std::vector<uint8_t> buf(DGS::MAX_PACKET_SIZE);
+            const uint64_t until = nowMs() + 1500;
+            while (nowMs() < until) {
+                const int n = writer.receive(writer.getSocketFD(), buf.data(), buf.size());
+                if (n <= 0) continue;
+                DGS::Packet q; q.setBuffer(buf.data(), (size_t)n);
+                DGS::Social::Reply x;
+                if (DGS::Social::unpackReply(q, x) && x.reqId == r.reqId) return x;
+            }
+            return rep;
+        };
+        DGS::Social::Request g; g.op = DGS::Social::GUILD_CREATE; g.actor = founder; g.text = guildName;
+        check(ask(g).ok, "a node creates a guild for a player (" + guildName + ")");
+        DGS::Law::Contract c;
+        c.title = pactTitle; c.parties = { { DGS::Law::PARTY_FACTION, 1 }, { DGS::Law::PARTY_FACTION, 2 } };
+        c.clauses = { { "no_aggression", "{}", "guerra", "paz", DGS::Law::BINDS_ALL } }; c.proposer = 0;
+        DGS::Packet cp; DGS::Law::packContract(cp, c);
+        DGS::Social::Request pr; pr.op = DGS::Social::LAW_PROPOSE; pr.blob.assign((const char*)cp.getRawData(), cp.getSize());
+        const DGS::Social::Reply r1 = ask(pr);
+        pact = r1.id;
+        check(r1.ok, "the game server proposes a pact between two factions");
+        DGS::Social::Request sg; sg.op = DGS::Social::LAW_SIGN; sg.id = pact; sg.party = 1;
+        check(ask(sg).ok, "and signs the other side: in force");
+        DGS::Social::Request br; br.op = DGS::Social::LAW_RECORD; br.id = pact; br.party = 0; br.kind = DGS::Law::REC_BREACH; br.about = 1; br.clause = 0; br.text = "frontera";
+        check(ask(br).ok, "a breach is recorded in it");
+    }
+
     std::this_thread::sleep_for(std::chrono::milliseconds(600));
 
     {
@@ -232,6 +285,13 @@ int main(int argc, char** argv)
           "and it is still PERMANENT, not silently turned into a finite one");
     check(h2.guildRank.count(kBanned) && h2.guildRank[kBanned] == 3,
           "the guild membership and its rank survived too");
+    check(h2.contractState.count(pactTitle) && h2.contractState[pactTitle] == DGS::Law::ACTIVE &&
+          h2.contractRecords[pactTitle] == 4,
+          "the LAW survived: the pact is still in force with its whole record (proposed, signed, active, breach)");
+    bool named = false;
+    for (const auto& [id, n] : h2.guildNames) named |= n == guildName;
+    check(named && h2.guildRank.count(founder) && h2.guildRank[founder] == DGS::Social::RANK_LEADER,
+          "and the new guild kept its NAME and its leader");
 
     // ══ C. Counter-proof ═════════════════════════════════════════════════════════════════════════
     check(h2.bans.count(kInnocent) == 0,

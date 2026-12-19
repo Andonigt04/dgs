@@ -367,6 +367,7 @@ namespace DGS
         if (data.dirtyMask & DIRTY_INVENTORY)
         {
             data.dataSize = read<uint16_t>();
+            if (data.dataSize > MAX_GHOST_DATA) throw std::runtime_error("GhostDelta dataSize out of range");
             readRaw(data.data, data.dataSize);
         }
 

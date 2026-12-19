@@ -143,6 +143,19 @@ namespace DGS
         // PLAYER TICKET (ticket.h): what a client presents first on a TCP player port (social), so the
         // node knows WHO it is — issued by the login, signed with the cluster secret.
         PKT_PLAYER_AUTH     = 36,
+        // THE SOCIAL PLANE A PLAYER CAN TOUCH (social_graph.h, law.h). A player ASKS (PKT_SOCIAL_REQUEST:
+        // befriend, invite, sign a contract…) and the social node decides, answers that one request
+        // (PKT_SOCIAL_REPLY) and tells whoever else it concerns (PKT_SOCIAL_NOTICE). Contracts and
+        // templates travel whole (PKT_LAW_CONTRACT / PKT_LAW_TEMPLATE), only to their parties; guild
+        // names are public (PKT_GUILD_INFO).
+        PKT_SOCIAL_REQUEST  = 37,
+        PKT_SOCIAL_REPLY    = 38,
+        PKT_SOCIAL_NOTICE   = 39,
+        PKT_LAW_CONTRACT    = 40,
+        PKT_LAW_TEMPLATE    = 41,
+        PKT_GUILD_INFO      = 42,
+        // WHAT A PLAYER HAS DONE (zone -> persistence): increments since the last one (PlayerStatsDelta).
+        PKT_PLAYER_STATS    = 43,
 
         PKT_DISCONNECT      = 255
     };
@@ -239,6 +252,18 @@ namespace DGS
         // the existing fields do not shift, and read back only if the datagram actually carries it —
         // a Command from something built before this field still parses, as AXIS_X.
         ResizeAxis  resizeAxis;
+    };
+
+    /// Payload of PKT_PLAYER_STATS: what the ZONE saw one player do since its last report. INCREMENTS, not
+    /// totals, so a player who crosses zones needs no handoff: each zone adds its own part.
+    /// Only what the zone itself accepted goes here; nothing a client merely claims.
+    struct PlayerStatsDelta
+    {
+        uint32_t uuid;
+        uint32_t playMs;      ///< time heard from
+        double   distanceM;   ///< path travelled (on foot or aboard something)
+        uint32_t placed;      ///< building pieces accepted
+        uint32_t removed;     ///< world objects destroyed
     };
 
     // Payload of PKT_PERSIST_RANGE: "every entity you have stored inside these chunks". `limit` caps
@@ -415,7 +440,10 @@ namespace DGS
         /// VEHICULO. Conducir es esto: el DGS no sabe que es un volante, solo quien controla que.
         ACTION_CONTROL = 10,
         /// ACT_RELEASE: los suelta.
-        ACTION_RELEASE = 11
+        ACTION_RELEASE = 11,
+        /// ACT_APPEND: adds ONE record to the log of a place (log_entity.h). For what would be thousands of entities:
+        /// dug ground. The payload is a log with a single record.
+        ACTION_APPEND  = 12
     };
 
     /// Una peticion de accion, del cliente a SU zona. No lleva uuid del objeto a proposito: quien

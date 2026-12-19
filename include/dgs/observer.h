@@ -21,10 +21,10 @@
 // cluster has DGS_UDP_KEY. An observer never becomes an entity.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 #include "include/dgs/network.h"
+#include "include/dgs/os_socket.h"
 #include "include/dgs/packet.h"
 #include "include/dgs/types.h"
 
-#include <sys/socket.h>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -242,9 +242,8 @@ namespace DGS
                 head.setPlayerFacing(true);   // the head's player port answers ZONE_LIST; needs only the CA
                 // Bounded connect: an observer that blocks on a dead head would block its own stop().
                 if (!head.connect(host.c_str(), port, 1000)) { m_headUp = false; sleepFor(1000); continue; }
-                timeval tv{ 1, 0 };
-                setsockopt(head.getSocketFD(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-                setsockopt(head.getSocketFD(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                os::setTimeoutMs(head.getSocketFD(), SO_RCVTIMEO, 1000);
+                os::setTimeoutMs(head.getSocketFD(), SO_SNDTIMEO, 1000);
                 while (!m_quit)
                 {
                     if (!head.send(head.getSocketFD(), req.getRawData(), req.getSize())) { m_headUp = false; break; }
@@ -274,8 +273,7 @@ namespace DGS
         {
             UDPSocket udp;
             udp.bind(0);
-            timeval tv{ 0, 100000 };
-            setsockopt(udp.getSocketFD(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            os::setTimeoutMs(udp.getSocketFD(), SO_RCVTIMEO, 100);
             if (m_token.empty())
                 std::cerr << "[Observer] DGS_OBSERVE_TOKEN is not set: the zones will refuse the "
                              "subscription and nothing will move." << std::endl;

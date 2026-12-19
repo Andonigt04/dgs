@@ -82,6 +82,10 @@ namespace DGS
         ACT_SPLIT    = 9,   // break that joint (payload: the other uuid; empty = all of target's joints)
         ACT_CONTROL  = 10,  // take the controls of world object `target` and its group (driving)
         ACT_RELEASE  = 11,  // let go of them
+        ACT_APPEND   = 12,  // add one record to the log of a place (payload: log_entity.h)
+        ACT_RESTORE  = 13,  // the ZONE tells the module about a world object it already had (payload: the object's own).
+                            // After a restart of either, the module knows nothing of what it once accepted. Never from a
+                            // client; the verdict is ignored
         ACT__COUNT
     };
 
