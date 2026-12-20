@@ -7,6 +7,7 @@
 #include "include/dgs/types.h"
 #include "include/dgs/law.h"
 #include "include/dgs/social_graph.h"
+#include "include/dgs/ticket.h"
 #include <csignal>
 
 #include <mongocxx/client.hpp>
@@ -512,6 +513,8 @@ int main()
                                     << bsoncxx::builder::stream::finalize, uniq2);
         db["player_stats"].create_index(bsoncxx::builder::stream::document{}
                                         << "uuid" << 1 << bsoncxx::builder::stream::finalize, uniq2);
+        db["player_profiles"].create_index(bsoncxx::builder::stream::document{}
+                                        << "uuid" << 1 << bsoncxx::builder::stream::finalize, uniq2);
         db["guilds"].create_index(bsoncxx::builder::stream::document{}
                                   << "guildId" << 1 << bsoncxx::builder::stream::finalize, uniq2);
         db["law_contracts"].create_index(bsoncxx::builder::stream::document{}
@@ -682,6 +685,24 @@ int main()
                             storePlayerStats(db, d);
                         } catch (const std::exception& ex) {
                             std::cerr << "[Persistence] FAILED to store player stats: " << ex.what() << std::endl;
+                        }
+                        return;
+                    }
+                    if (p.getType() == DGS::PKT_PLAYER_PROFILE)
+                    {
+                        try {
+                            using namespace bsoncxx::builder::stream;
+                            std::string bytes; const uint32_t uuid = p.unpackPlayerProfile(bytes);
+                            if (!uuid || bytes.empty() || bytes.size() > DGS::MAX_PLAYER_PROFILE) return;
+                            // Stored as it came: what it says is between the game and whoever reads it for the game.
+                            document f{}; f << "uuid" << (int32_t)uuid;
+                            const bsoncxx::types::b_binary data{ bsoncxx::binary_sub_type::k_binary, (uint32_t)bytes.size(),
+                                                                 reinterpret_cast<const uint8_t*>(bytes.data()) };
+                            document set{}; set << "$set" << open_document << "data" << data << close_document;
+                            mongocxx::options::update up{}; up.upsert(true);
+                            db["player_profiles"].update_one(f.view(), set.view(), up);
+                        } catch (const std::exception& ex) {
+                            std::cerr << "[Persistence] FAILED to store a player's profile: " << ex.what() << std::endl;
                         }
                         return;
                     }

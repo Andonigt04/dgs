@@ -82,15 +82,25 @@ namespace DGS
         return true;
     }
 
-    /// PKT_PLAYER_AUTH: the ticket, first thing on a player port.
-    inline void packPlayerAuth(Packet& p, const std::string& ticket)
+    /// Bytes a game may keep per player (Client::setProfile).
+    static constexpr size_t MAX_PLAYER_PROFILE = 512;
+
+    /// PKT_PLAYER_AUTH: the ticket, first thing on a player port, and the player's profile: optional bytes
+    /// that belong to the game (a client with nothing to say, or an older one, sends only the ticket).
+    inline void packPlayerAuth(Packet& p, const std::string& ticket, const std::string& profile = "")
     {
         p.clear(); p.write<PacketType>(PKT_PLAYER_AUTH); p.writeString(ticket.substr(0, 128));
+        if (!profile.empty() && profile.size() <= MAX_PLAYER_PROFILE) p.writeString(profile);
     }
-    inline bool unpackPlayerAuth(Packet p, std::string& ticket)
+    inline bool unpackPlayerAuth(Packet p, std::string& ticket, std::string* profile = nullptr)
     {
         if (p.getType() != PKT_PLAYER_AUTH) return false;
         try { p.unpackPacketType(); ticket = p.readString(); } catch (const std::exception&) { return false; }
+        if (profile)
+        {
+            try { *profile = p.readString(); } catch (const std::exception&) { profile->clear(); }
+            if (profile->size() > MAX_PLAYER_PROFILE) profile->clear();
+        }
         return ticket.size() <= 128;
     }
 }

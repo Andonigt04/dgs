@@ -156,6 +156,8 @@ namespace DGS
         PKT_GUILD_INFO      = 42,
         // WHAT A PLAYER HAS DONE (zone -> persistence): increments since the last one (PlayerStatsDelta).
         PKT_PLAYER_STATS    = 43,
+        // WHAT THE GAME KEEPS ABOUT A PLAYER (social -> persistence): uuid + bytes only the game understands.
+        PKT_PLAYER_PROFILE  = 44,
 
         PKT_DISCONNECT      = 255
     };

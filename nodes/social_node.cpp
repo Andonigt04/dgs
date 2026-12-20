@@ -787,11 +787,16 @@ int main()
                     {
                         if (p.getType() == DGS::PKT_PLAYER_AUTH)
                         {
-                            std::string ticket; uint32_t who = 0;
-                            if (DGS::unpackPlayerAuth(p, ticket) && DGS::verifyTicket(ticket, (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(), who))
+                            std::string ticket, profile; uint32_t who = 0;
+                            if (DGS::unpackPlayerAuth(p, ticket, &profile) && DGS::verifyTicket(ticket, (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(), who))
                             {
                                 players.bindIdentity(fd, who);
                                 sendPlayerState(socialSocket, fd, who, st);   // now we know whose corner to send
+                                if (!profile.empty())
+                                {
+                                    DGS::Packet out; out.packPlayerProfile(who, profile);
+                                    persistence.send(persistence.getSocketFD(), out.getRawData(), out.getSize());
+                                }
                             }
                             else
                                 std::cerr << "[Social] player fd=" << fd << ": invalid or expired ticket" << std::endl;

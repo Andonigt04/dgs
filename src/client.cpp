@@ -209,7 +209,7 @@ namespace DGS
         if (m_socialUp && !m_ticket.empty())
         {
             // WHO this connection is (ticket.h): without it the social node will not carry our chat.
-            Packet pa; packPlayerAuth(pa, m_ticket);
+            Packet pa; packPlayerAuth(pa, m_ticket, m_profile);
             m_social.send(m_social.getSocketFD(), pa.getRawData(), pa.getSize());
         }
         if (m_socialUp)

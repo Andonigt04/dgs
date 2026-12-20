@@ -26,6 +26,15 @@ namespace DGS
 
         bool connect(const std::string& headHost, int headPort, const std::string& username, const std::string& password, const std::string& apiHost,  int apiPort);
 
+        /// What the GAME wants its cluster to keep about this player. Opaque bytes: dgs stores them by uuid and
+        /// never looks inside. Before `connect`. @return false if over MAX_PLAYER_PROFILE (nothing is kept).
+        bool setProfile(const std::string& bytes)
+        {
+            if (bytes.size() > MAX_PLAYER_PROFILE) return false;
+            m_profile = bytes;
+            return true;
+        }
+
         void disconnect();
 
         /// LO QUE ESTE JUGADOR DICE DE SI MISMO, en una sola llamada.
@@ -225,6 +234,7 @@ namespace DGS
         std::vector<ActionAck>                m_actionAcks;           // ver pollActionResults()
         uint32_t                              m_nextActionId  = 1;    // correlacion cliente<->respuesta
         uint32_t                              m_session       = 0;   // ver sessionId()
+        std::string                           m_profile;             // see setProfile
         std::string                           m_ticket;              // login ticket for TCP player ports (ticket.h)
         bool                                  m_headAnswered  = false;
 

@@ -347,6 +347,10 @@ if (DGS_HAVE_MONGO)
     add_executable(player_stats_e2e_test tests/player_stats_e2e.cpp ${COMMON_SRCS})
     target_link_libraries(player_stats_e2e_test mongo::mongocxx_shared mongo::bsoncxx_shared Threads::Threads)
 
+    # What the game keeps about a player reaches the database untouched, and only its owner can change it.
+    add_executable(player_profile_e2e_test tests/player_profile_e2e.cpp ${COMMON_SRCS})
+    target_link_libraries(player_profile_e2e_test mongo::mongocxx_shared mongo::bsoncxx_shared Threads::Threads)
+
     # A ban must survive a restart of the social node.
     add_executable(social_persist_e2e_test tests/social_persist_e2e.cpp ${COMMON_SRCS})
     target_link_libraries(social_persist_e2e_test Threads::Threads)
@@ -471,6 +475,10 @@ if (DGS_HAVE_MONGO)
     add_test(NAME player_stats_e2e COMMAND player_stats_e2e_test
              $<TARGET_FILE:zone_node> $<TARGET_FILE:persistance_node>)
     set_tests_properties(player_stats_e2e PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
+
+    add_test(NAME player_profile_e2e COMMAND player_profile_e2e_test
+             $<TARGET_FILE:social_node> $<TARGET_FILE:persistance_node>)
+    set_tests_properties(player_profile_e2e PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
 
     add_test(NAME social_persist_e2e COMMAND social_persist_e2e_test
              $<TARGET_FILE:social_node> $<TARGET_FILE:persistance_node>)

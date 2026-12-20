@@ -189,6 +189,13 @@ namespace DGS
             return d;
         }
 
+        /// What the game keeps about a player, opaque, social -> persistence (PKT_PLAYER_PROFILE).
+        void packPlayerProfile(uint32_t uuid, const std::string& bytes)
+        {
+            clear(); write<PacketType>(PKT_PLAYER_PROFILE); write<uint32_t>(uuid); writeString(bytes);
+        }
+        uint32_t unpackPlayerProfile(std::string& bytes) { readPos = 1; const uint32_t uuid = read<uint32_t>(); bytes = readString(); return uuid; }
+
         EntityTransfer unpackEntityTransfer();
         /// Non-throwing decode for anything reading from the network. @return false if the buffer is
         /// not a well-formed PKT_ENTITY_TRANSFER (wrong type, truncated, or a lying `dataSize`).
