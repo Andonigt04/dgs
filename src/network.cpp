@@ -885,18 +885,22 @@ namespace DGS
     }
 
     /// When were these certificate, key and CA files last changed? 0 if any cannot be read.
+    /// Only compared for equality, so it mixes the times in UNSIGNED arithmetic: the file clock of
+    /// libstdc++ counts from 2174, so today's times are large negative nanoseconds and adding them as
+    /// signed overflowed (undefined behaviour, caught by UBSan). Unsigned wraps by definition, and
+    /// multiplying before adding also tells a swapped pair of times apart.
     static long long tlsFilesStamp(const std::string (&files)[3])
     {
-        long long sum = 0;
+        unsigned long long mix = 0;
         for (const auto& f : files)
         {
             if (f.empty()) continue;   // a player-facing context uses only cert+key, or only the CA
             std::error_code ec;
             const auto when = std::filesystem::last_write_time(f, ec);
             if (ec) return 0;
-            sum += (long long)std::chrono::duration_cast<std::chrono::nanoseconds>(when.time_since_epoch()).count();
+            mix = mix * 1000003ULL + (unsigned long long)std::chrono::duration_cast<std::chrono::nanoseconds>(when.time_since_epoch()).count();
         }
-        return sum;
+        return mix == 0 ? 1 : (long long)mix;   // 0 means "cannot be read"; the cast is modulo 2^64 (GCC, Clang, MSVC; the rule from C++20)
     }
 
     /// Builds (or REBUILDS) the TLS context.
