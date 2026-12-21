@@ -1,0 +1,3 @@
+# florem's web, already built (context = the folder vite leaves).
+FROM docker.io/nginxinc/nginx-unprivileged:stable-alpine
+COPY . /usr/share/nginx/html

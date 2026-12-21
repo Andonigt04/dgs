@@ -5,6 +5,7 @@
 #include "include/dgs/auth.h"
 #include "include/dgs/logger.h"
 #include "include/dgs/types.h"
+#include "include/dgs/item_tally.h"
 #include "include/dgs/law.h"
 #include "include/dgs/social_graph.h"
 #include "include/dgs/ticket.h"
@@ -106,6 +107,18 @@ static void storePlayerStats(mongocxx::database& db, const DGS::PlayerStatsDelta
            << "$setOnInsert" << open_document << "firstSeenMs" << now << close_document;
     mongocxx::options::update up{}; up.upsert(true);
     db["player_stats"].update_one(filter.view(), update.view(), up);
+}
+
+// WHAT WAS SAID, for the website: it shows the same conversations to the same people. The local channel never
+// gets here (the zone does not send it), and everything goes by itself after CHAT_KEEP_DAYS.
+static constexpr int CHAT_KEEP_DAYS = 30;
+static void storeChat(mongocxx::database& db, const DGS::ChatMessage& c)
+{
+    using namespace bsoncxx::builder::stream;
+    document d{};
+    d << "channel" << (int32_t)c.channel << "to" << (int64_t)c.to << "uuid" << (int32_t)c.uuid
+      << "text" << std::string(c.text) << "at" << bsoncxx::types::b_date{ std::chrono::milliseconds{ (int64_t)nowMs() } };
+    db["chat"].insert_one(d.view());
 }
 
 /// One stored document -> one EntityTransfer. Shared by the by-uuid read and the by-range one, so the
@@ -335,6 +348,15 @@ static void storeLaw(mongocxx::database& db, const DGS::Packet& p)
         DGS::Law::Contract c;
         if (!DGS::Law::unpackContract(p, c)) throw std::runtime_error("malformed contract");
         storeBlob(db, "law_contracts", (int64_t)c.id, (int32_t)c.state, p);
+        // Who is in it, readable without knowing the packet: the website shows an alliance its conversation.
+        bsoncxx::builder::basic::array parties;
+        for (const auto& x : c.parties)
+            parties.append(bsoncxx::builder::basic::make_document(bsoncxx::builder::basic::kvp("kind", (int32_t)x.kind),
+                                                                  bsoncxx::builder::basic::kvp("id", (int64_t)x.id)));
+        document f{}; f << "id" << (int64_t)c.id;
+        document set{}; set << "$set" << bsoncxx::builder::stream::open_document << "title" << c.title
+                            << "parties" << parties.extract() << bsoncxx::builder::stream::close_document;
+        db["law_contracts"].update_one(f.view(), set.view());
     }
     else if (p.getType() == DGS::PKT_LAW_TEMPLATE)
     {
@@ -521,6 +543,12 @@ int main()
                                          << "id" << 1 << bsoncxx::builder::stream::finalize, uniq2);
         db["law_templates"].create_index(bsoncxx::builder::stream::document{}
                                          << "id" << 1 << bsoncxx::builder::stream::finalize, uniq2);
+        db["chat"].create_index(bsoncxx::builder::stream::document{}
+                                << "channel" << 1 << "to" << 1 << "_id" << -1 << bsoncxx::builder::stream::finalize);
+        mongocxx::options::index old{};
+        old.expire_after(std::chrono::seconds{ CHAT_KEEP_DAYS * 24 * 3600 });
+        db["chat"].create_index(bsoncxx::builder::stream::document{}
+                                << "at" << 1 << bsoncxx::builder::stream::finalize, old);
         std::cout << "[Persistence] social indexes ready" << std::endl;
     } catch (const std::exception& ex) {
         std::cerr << "[Persistence] could not create the uuid index (" << ex.what()
@@ -655,6 +683,14 @@ int main()
                         }
                         return;
                     }
+                    if (p.getType() == DGS::PKT_CHAT)
+                    {
+                        try { storeChat(db, p.unpackChatMessage()); }
+                        catch (const std::exception& ex) {
+                            std::cerr << "[Persistence] FAILED to store chat: " << ex.what() << std::endl;
+                        }
+                        return;
+                    }
                     if (p.getType() == DGS::PKT_ACCOUNT)
                     {
                         try {
@@ -685,6 +721,22 @@ int main()
                             storePlayerStats(db, d);
                         } catch (const std::exception& ex) {
                             std::cerr << "[Persistence] FAILED to store player stats: " << ex.what() << std::endl;
+                        }
+                        return;
+                    }
+                    if (p.getType() == DGS::PKT_ITEM_TALLY)
+                    {
+                        // One document per kind of thing, for the whole world. No player in it, on purpose.
+                        try {
+                            using namespace bsoncxx::builder::stream;
+                            std::string kind; const uint64_t n = p.unpackItemTally(kind);
+                            if (!DGS::ItemTally::isName(kind) || !n || n > 1000000000ull) return;
+                            document f{}; f << "_id" << kind;
+                            document inc{}; inc << "$inc" << open_document << "n" << (int64_t)n << close_document;
+                            mongocxx::options::update up{}; up.upsert(true);
+                            db["items_obtained"].update_one(f.view(), inc.view(), up);
+                        } catch (const std::exception& ex) {
+                            std::cerr << "[Persistence] FAILED to count items: " << ex.what() << std::endl;
                         }
                         return;
                     }

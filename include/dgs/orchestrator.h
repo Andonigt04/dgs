@@ -1,6 +1,7 @@
 #ifndef DGS_ORCHESTRATOR_H
 #define DGS_ORCHESTRATOR_H
 
+#include "include/dgs/host.h"
 #include "include/dgs/types.h"
 #include "include/dgs/network.h"
 // ⚠️ This header USES `DGS::Packet` and did not include it: it only compiled if whoever included it
@@ -1199,10 +1200,11 @@ namespace DGS
                                                          const std::string& podIP,
                                                          const std::string& csX = "1.0",
                                                          const std::string& csY = "1.0",
-                                                         const std::string& csZ = "1.0")
+                                                         const std::string& csZ = "1.0",
+                                                         const std::string& publicHost = "")
             {
                 auto i = [](int32_t v) { return std::to_string(v); };
-                return {
+                std::vector<std::string> env = {
                     "CHUNK_X_MIN=" + i(xMin), "CHUNK_X_MAX=" + i(xMax),
                     "CHUNK_Y_MIN=" + i(yMin), "CHUNK_Y_MAX=" + i(yMax),
                     "CHUNK_Z_MIN=" + i(zMin), "CHUNK_Z_MAX=" + i(zMax),
@@ -1211,6 +1213,23 @@ namespace DGS
                     "HEAD_SERVER_HOST=" + headHost, "HEAD_SERVER_PORT=" + headPort,
                     "MY_POD_IP=" + podIP
                 };
+                // Only with DGS_PUBLIC_DOMAIN: without it a zone is announced by its IP, as always.
+                if (!publicHost.empty()) env.push_back("ZONE_PUBLIC_HOST=" + publicHost);
+                return env;
+            }
+
+            /// OPTIONAL DNS (DGS_PUBLIC_DOMAIN, e.g. "florem.net"): each zone this head creates is
+            /// announced to players as "zone-N.<domain>", with its IP after it as the fallback (host.h),
+            /// so a broken or missing DNS record costs nothing but a log line. Unset = "" = IPs only.
+            /// The DNS must answer that name (a wildcard *.<domain> does for every zone) and the
+            /// players' certificate is not involved: zones speak UDP.
+            static std::string zonePublicHost(const std::string& nodeName)
+            {
+                const std::string domain = DGS::envOr("DGS_PUBLIC_DOMAIN", "");
+                const std::string prefix = "zone-node-";
+                const std::string label  = nodeName.rfind(prefix, 0) == 0 ? "zone-" + nodeName.substr(prefix.size())
+                                                                          : nodeName;
+                return domain.empty() ? std::string() : DGS::publicName(label, domain, "");
             }
 
             // §3.8 (P8) LOCAL: the "pod" is a forked process with the SAME topology env as the
@@ -1252,7 +1271,7 @@ namespace DGS
                 {
                     // Child: becomes the zone_node with the topology env (the same one k8s gets).
                     auto env = zoneSpawnEnv(xMin, xMax, yMin, yMax, zMin, zMax, udpPort,
-                                            headHost, headPort, podIP, csX, csY, csZ);
+                                            headHost, headPort, podIP, csX, csY, csZ, zonePublicHost(name));
                     for (const auto& kv : env) putenv(const_cast<char*>(kv.c_str()));
 
                     execl(bin.c_str(), bin.c_str(), (char*)nullptr);
@@ -1318,6 +1337,7 @@ namespace DGS
                         R"({"name":"HEAD_SERVER_HOST","value":"head-server"},)"
                         R"({"name":"HEAD_SERVER_PORT","value":"24424"},)"
                         R"({"name":"MY_POD_IP","value":")" + podIP + R"("},)"
+                        R"({"name":"ZONE_PUBLIC_HOST","value":")" + zonePublicHost(name) + R"("},)"
                         R"({"name":"ZONE_UDP_PORT","value":")" + std::to_string(udpPort) + R"("},)"
                         R"({"name":"CHUNK_X_MIN","value":")" + i(xMin) + R"("},)"
                         R"({"name":"CHUNK_X_MAX","value":")" + i(xMax) + R"("},)"

@@ -189,6 +189,10 @@ namespace DGS
             return d;
         }
 
+        /// More of one thing, zone -> persistence (PKT_ITEM_TALLY).
+        void packItemTally(const std::string& kind, uint64_t n) { clear(); write<PacketType>(PKT_ITEM_TALLY); writeString(kind); write<uint64_t>(n); }
+        uint64_t unpackItemTally(std::string& kind) { readPos = 1; kind = readString(); return read<uint64_t>(); }
+
         /// What the game keeps about a player, opaque, social -> persistence (PKT_PLAYER_PROFILE).
         void packPlayerProfile(uint32_t uuid, const std::string& bytes)
         {

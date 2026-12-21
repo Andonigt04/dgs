@@ -1,5 +1,6 @@
 #include "include/dgs/network.h"
 #include "include/dgs/types.h"
+#include "include/dgs/host.h"
 
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -51,6 +52,54 @@ namespace DGS
         return addr;
     }
 
+    namespace { int resolveCached(const std::string& host, int timeoutMs, std::vector<sockaddr_storage>& out); }
+
+    /// One literal address into `dest`. False if it is not a literal of this build's family.
+    static bool literalDest(const std::string& address, SocketAddrType& dest)
+    {
+#ifdef HARUKA_IPV6
+        if (inet_pton(AF_INET6, address.c_str(), &dest.sin6_addr) == 1) return true;
+        if (address.find(':') == std::string::npos)
+        {
+            const std::string mapped = "::ffff:" + address;
+            if (inet_pton(AF_INET6, mapped.c_str(), &dest.sin6_addr) == 1) return true;
+        }
+        return false;
+#else
+        if (inet_pton(AF_INET, address.c_str(), &dest.sin_addr) == 1) return true;
+        return address.rfind("::ffff:", 0) == 0 && inet_pton(AF_INET, address.c_str() + 7, &dest.sin_addr) == 1;
+#endif
+    }
+
+    /// A NAME into `dest`, from the shared resolver cache, waiting at most 1 ms: a datagram is never
+    /// held up by DNS. The first send to a new name finds the lookup still running and fails (or falls
+    /// back to the next candidate); the next ones find it cached (30 s, like TCP's).
+    static bool namedDest(const std::string& name, SocketAddrType& dest)
+    {
+        std::vector<sockaddr_storage> addrs;
+        if (resolveCached(name, 1, addrs) != 0) return false;
+        for (const sockaddr_storage& a : addrs)
+        {
+#ifdef HARUKA_IPV6
+            if (a.ss_family == AF_INET6) { dest.sin6_addr = ((const sockaddr_in6&)a).sin6_addr; return true; }
+#endif
+        }
+        for (const sockaddr_storage& a : addrs)
+        {
+            if (a.ss_family != AF_INET) continue;
+#ifdef HARUKA_IPV6
+            // A v4 answer on a dual-stack socket: the v4-mapped form, as for a literal.
+            std::memset(&dest.sin6_addr, 0, sizeof(dest.sin6_addr));
+            dest.sin6_addr.s6_addr[10] = 0xff; dest.sin6_addr.s6_addr[11] = 0xff;
+            std::memcpy(&dest.sin6_addr.s6_addr[12], &((const sockaddr_in&)a).sin_addr, 4);
+#else
+            dest.sin_addr = ((const sockaddr_in&)a).sin_addr;
+#endif
+            return true;
+        }
+        return false;
+    }
+
     /// ⚠️ EL `inet_pton` DE `send`/`sendRaw` SE LLAMABA SIN MIRAR SI FUNCIONABA, y ese es el fallo
     /// silencioso del que todos los demas sintomas eran humo. Si el literal prometido no parsea en la
     /// familia de ESTE socket — una zona anunciada en IPv6 (`MY_POD_IP`) contra un cliente build IPv4,
@@ -60,35 +109,32 @@ namespace DGS
     /// @param dest ya con `family` y `port` puestos por el llamador.
     static bool resolveDest(const std::string& address, SocketAddrType& dest)
     {
-#ifdef HARUKA_IPV6
-        // ⚠️ glibc NO acepta un literal IPv4 desnudo ("127.0.0.1") en `inet_pton(AF_INET6, ...)` — solo
-        // la forma v4-mapeada "::ffff:a.b.c.d". La zona del demo anuncia `MY_POD_IP=127.0.0.1` y el
-        // build IPv6 lo REchazaba: el hello del viewer (y el transform del cliente v6) se hundia,
-        // y por eso la zona "no registra" a nadie. Un socket IPv6 llega a un peer IPv4 por la
-        // v4-mapeada (dual-stack, V6ONLY=0 en Linux), asi que un literal v4 se envuelve.
-        if (inet_pton(AF_INET6, address.c_str(), &dest.sin6_addr) == 1) return true;
-        if (address.find(':') == std::string::npos)
+        // The common case first and with nothing allocated: a zone answers its players at the literal
+        // address their datagrams came from, many times per tick.
+        if (address.find(',') == std::string::npos && literalDest(address, dest)) return true;
+
+        // A host spec (host.h): a name, or a list with fallbacks. The first candidate that gives an
+        // address wins; a name still being looked up lets the next one (usually its IP) carry this send.
+        for (const std::string& c : hostCandidates(address))
+            if (literalDest(c, dest) || namedDest(c, dest)) return true;
+
+        // Logged once per address: a sender retries every tick and must not flood the log.
+        static std::mutex m;
+        static std::map<std::string, bool>* told = new std::map<std::string, bool>;
+        std::lock_guard<std::mutex> g(m);
+        if (!(*told)[address])
         {
-            const std::string mapped = "::ffff:" + address;
-            if (inet_pton(AF_INET6, mapped.c_str(), &dest.sin6_addr) == 1) return true;
-        }
-        std::cerr << "[UDPSocket] send: '" << address << "' no parsea en IPv6 (build HARUKA_IPV6)"
-                  << std::endl;
-        return false;
+            (*told)[address] = true;
+#ifdef HARUKA_IPV6
+            std::cerr << "[UDPSocket] send: '" << address << "' no resuelve (ni literal IPv6/v4 ni nombre; "
+                         "un nombre nuevo tarda un envio en resolverse)" << std::endl;
 #else
-        if (inet_pton(AF_INET, address.c_str(), &dest.sin_addr) == 1) return true;
-        // Un origen grabado por un nodo IPv6 trae la forma "::ffff:a.b.c.d" (v4-mapeada). Para el
-        // destino de un socket v4 la direccion v4 que lleva dentro es la que vale: es el caso real de
-        // "zona v6, cliente v4" que se perdia sin dejar rastro en ninguna parte.
-        if (address.rfind("::ffff:", 0) == 0 &&
-            inet_pton(AF_INET, address.c_str() + 7, &dest.sin_addr) == 1) return true;
-        std::cerr << "[UDPSocket] send: '" << address << "' no parsea en IPv4"
-                  << (address.find(':') != std::string::npos
-                          ? " (parece IPv6; este build es solo IPv4)"
-                          : "")
-                  << std::endl;
-        return false;
+            std::cerr << "[UDPSocket] send: '" << address << "' no resuelve en IPv4"
+                      << (address.find(':') != std::string::npos ? " (parece IPv6; este build es solo IPv4)" : "")
+                      << " (un nombre nuevo tarda un envio en resolverse)" << std::endl;
 #endif
+        }
+        return false;
     }
 
     UDPSocket::UDPSocket()
@@ -1285,6 +1331,16 @@ namespace DGS
             out = e->addrs;
             return 0;
         }
+
+        // The same cache for a datagram's destination (namedDest): only the addresses are wanted.
+        int resolveCached(const std::string& host, int timeoutMs, std::vector<sockaddr_storage>& out)
+        {
+            std::vector<ResolvedAddr> v;
+            const int rc = resolveWithDeadline(host, 0, timeoutMs, v);
+            out.clear();
+            for (const ResolvedAddr& a : v) out.push_back(a.addr);
+            return rc;
+        }
     }
 
     bool TCPSocket::connect(const std::string& address, int port, int timeoutMs)
@@ -1299,6 +1355,35 @@ namespace DGS
         // Resolved without pinning a family, trying each candidate by creating the socket with THAT
         // candidate's family. The constructor's socket has a fixed family, so it cannot serve both.
         const auto t0 = std::chrono::steady_clock::now();
+
+        // A HOST SPEC WITH FALLBACKS (host.h): "login.florem.net,192.168.0.22". Each candidate is a whole
+        // connect of its own, TLS name check included: the certificate must carry the name or the IP
+        // that was actually dialled, so the fallback is as safe as the first choice. They share the
+        // caller's deadline, but the last one always gets at least a second of its own.
+        if (address.find(',') != std::string::npos)
+        {
+            const std::vector<std::string> cands = hostCandidates(address);
+            for (size_t i = 0; i < cands.size(); ++i)
+            {
+                int budget = timeoutMs;
+                if (timeoutMs > 0)
+                {
+                    const int spent = (int)std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0).count();
+                    const int left = std::max(0, timeoutMs - spent);
+                    budget = (i + 1 == cands.size()) ? std::max(1000, left)
+                                                     : std::max(1, left / (int)(cands.size() - i));
+                }
+                if (connect(cands[i], port, budget))
+                {
+                    if (i > 0) std::cerr << "[TCPSocket] " << cands[0] << " no contesto: conectado por el respaldo "
+                                         << cands[i] << ":" << port << std::endl;
+                    return true;
+                }
+            }
+            return false;
+        }
+
         // What is left of the caller's deadline: resolution, TCP connect and TLS share ONE budget.
         auto remaining = [&]() -> int {
             if (timeoutMs <= 0) return timeoutMs;

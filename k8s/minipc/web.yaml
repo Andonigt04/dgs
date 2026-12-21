@@ -1,0 +1,71 @@
+# https://192.168.0.22 -> florem's web (its /api goes to survival-api: survival-api/k8s/minipc/extra.yaml).
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: florem-web, namespace: dgs }
+data:
+  default.conf: |
+    server {
+      listen 8080;
+      root /usr/share/nginx/html;
+      location / { try_files $uri /index.html; add_header Cache-Control "no-cache"; }
+      location /assets/ { expires 30d; }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: florem-web, namespace: dgs }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: florem-web } }
+  template:
+    metadata: { labels: { app: florem-web } }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 101, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: florem-web
+          image: florem-web:local
+          imagePullPolicy: Never
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          ports: [{ containerPort: 8080 }]
+          readinessProbe: { httpGet: { path: /, port: 8080 } }
+          resources: { requests: { cpu: 10m, memory: 16Mi }, limits: { cpu: 250m, memory: 64Mi } }
+          volumeMounts:
+            - { name: conf, mountPath: /etc/nginx/conf.d, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - { name: conf, configMap: { name: florem-web } }
+        - { name: tmp, emptyDir: {} }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: florem-web, namespace: dgs }
+spec:
+  selector: { app: florem-web }
+  ports: [{ port: 80, targetPort: 8080 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: florem-web
+  namespace: dgs
+  annotations: { traefik.ingress.kubernetes.io/router.entrypoints: websecure }
+spec:
+  ingressClassName: traefik
+  tls: [{ secretName: survival-api-tls }]
+  rules:
+    - http:
+        paths: [{ path: /, pathType: Prefix, backend: { service: { name: florem-web, port: { number: 80 } } } }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: florem-web, namespace: dgs }
+spec:
+  podSelector: { matchLabels: { app: florem-web } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { app.kubernetes.io/name: traefik } }
+      ports: [{ protocol: TCP, port: 8080 }]
+  egress: []

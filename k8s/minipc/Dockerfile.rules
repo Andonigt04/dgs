@@ -1,0 +1,17 @@
+# A node (zone or validator) with the GAME's rules module, the same file the game was built with. Without it
+# the validator refuses every action. Fedora and not ubuntu 22.04: the module needs the glibc it was built on.
+ARG NODE
+FROM ${NODE} AS node
+FROM registry.fedoraproject.org/fedora-minimal:45
+RUN microdnf -y install libstdc++ && microdnf clean all \
+    && mkdir -p /var/lib/dgs && chown 10001:10001 /var/lib/dgs
+COPY --from=node /usr/local/bin/ /usr/local/bin/
+# The OpenSSL the node was linked with: Fedora has moved on to another major version.
+COPY --from=node /usr/lib/x86_64-linux-gnu/libssl.so.3 /usr/lib/x86_64-linux-gnu/libcrypto.so.3 /usr/local/lib/
+ENV LD_LIBRARY_PATH=/usr/local/lib
+COPY libharuka_rules.so /usr/local/lib/libharuka_rules.so
+WORKDIR /var/lib/dgs
+USER 10001:10001
+ARG BIN
+ENV BIN=${BIN}
+CMD ["sh", "-c", "exec $BIN"]

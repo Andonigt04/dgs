@@ -1,0 +1,113 @@
+# https://192.168.0.22/cdn: what is downloaded and what is looked at a lot.
+#   /cdn/releases/latest.json            which versions there are (written by ./deploy.sh release)
+#   /cdn/releases/<what>/<version>/...   the files; a version is never changed, so they are kept for a year
+#   /cdn/releases/game/blobs/<sha256>.gz  each file of the game once, for updates that download only what changed (release.py)
+#   /cdn/slides/<id>                     the website's pictures: asked of survival-api once and kept here
+# Behind a real CDN one day: this is its origin, and only the address (VITE_CDN_URL) changes.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: cdn-files, namespace: dgs }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 20Gi } }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: cdn, namespace: dgs }
+data:
+  default.conf: |
+    proxy_cache_path /tmp/slides keys_zone=slides:1m max_size=200m inactive=30d use_temp_path=off;
+    server {
+      listen 8080;
+      server_tokens off;
+      location = /healthz { return 200; }
+      location = /cdn/releases/latest.json { alias /files/latest.json; default_type application/json; add_header Cache-Control "no-cache"; add_header Access-Control-Allow-Origin "*"; }
+      location ~ "^/cdn/releases/((?:game|launcher)/[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*)$" {
+        alias /files/$1; default_type application/octet-stream; sendfile on; tcp_nopush on;
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        add_header X-Content-Type-Options nosniff;          # one add_header here and those of the server no longer count
+      }
+      location ~ "^/cdn/slides/([0-9]+)$" {
+        proxy_pass http://$api/api/slides/$1/picture;
+        proxy_cache slides; proxy_cache_key $1; proxy_cache_lock on;
+        # A deleted picture is gone from here in ten minutes, and while the API is down they are still seen.
+        proxy_ignore_headers Cache-Control Expires; proxy_cache_valid 200 10m; proxy_cache_valid 404 10s;
+        proxy_cache_use_stale error timeout updating http_502 http_503 http_504;
+        proxy_hide_header Cache-Control;
+        add_header Cache-Control "public, max-age=600"; add_header X-Cache $upstream_cache_status;
+      }
+      location / { return 404; }
+      set $api survival-api-svc.dgs.svc.cluster.local;      # a variable: nginx starts although the API is not there yet
+      resolver 10.43.0.10 valid=30s;
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: cdn, namespace: dgs }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: cdn } }
+  template:
+    metadata: { labels: { app: cdn } }
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext: { runAsNonRoot: true, runAsUser: 101, runAsGroup: 101, fsGroup: 101, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: cdn
+          image: florem-web:local       # only for its nginx
+          imagePullPolicy: Never
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          ports: [{ containerPort: 8080 }]
+          readinessProbe: { httpGet: { path: /healthz, port: 8080 } }
+          resources: { requests: { cpu: 10m, memory: 16Mi }, limits: { cpu: 500m, memory: 256Mi } }
+          volumeMounts:
+            - { name: files, mountPath: /files, readOnly: true }
+            - { name: conf, mountPath: /etc/nginx/conf.d, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+        - name: publish                 # the only one that can write: ./deploy.sh release puts the files in through it
+          image: busybox:1.36
+          command: [sh, -c, "trap exit TERM; while :; do sleep 3600 & wait; done"]
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          resources: { requests: { cpu: 10m, memory: 8Mi }, limits: { cpu: "1", memory: 128Mi } }
+          volumeMounts: [{ name: files, mountPath: /files }]
+      volumes:
+        - { name: files, persistentVolumeClaim: { claimName: cdn-files } }
+        - { name: conf, configMap: { name: cdn } }
+        - { name: tmp, emptyDir: { sizeLimit: 300Mi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: cdn, namespace: dgs }
+spec:
+  selector: { app: cdn }
+  ports: [{ port: 80, targetPort: 8080 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: cdn
+  namespace: dgs
+  annotations: { traefik.ingress.kubernetes.io/router.entrypoints: websecure }
+spec:
+  ingressClassName: traefik
+  tls: [{ secretName: survival-api-tls }]
+  rules:
+    - http:
+        paths: [{ path: /cdn, pathType: Prefix, backend: { service: { name: cdn, port: { number: 80 } } } }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: cdn, namespace: dgs }
+spec:
+  podSelector: { matchLabels: { app: cdn } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { app.kubernetes.io/name: traefik } }
+      ports: [{ protocol: TCP, port: 8080 }]
+  egress:
+    - to: [{ podSelector: { matchLabels: { app: survival-api } } }]
+      ports: [{ protocol: TCP, port: 8080 }]

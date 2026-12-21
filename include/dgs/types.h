@@ -18,7 +18,10 @@ namespace DGS
 
     static constexpr uint8_t  MAX_ZONES       = 16;
     // Max lengths (see §4.6 of the plan): replaces the magic 16/4096.
-    static constexpr uint32_t MAX_ADDR_LEN    = 16;    // "255.255.255.255"+null. IPv6 → 46 (see the HARUKA_USE_IPV6 build).
+    // A HOST SPEC, not only an IPv4: a DNS name (up to 253) or a list with fallbacks, "zone-2.florem.net,
+    // 192.168.0.22" (host.h). 16 only held "255.255.255.255"+null: names and IPv6 were cut silently. The
+    // wire carries these fields as length-prefixed strings (packet.cpp), so the size is local memory only.
+    static constexpr uint32_t MAX_ADDR_LEN    = 256;
     static constexpr uint32_t MAX_ENTITY_DATA = 4096;  // max opaque payload of one entity.
     static constexpr uint32_t MAX_PACKET_SIZE = 65536; // datagram/packet cap (see §4.6 bug 6 and network.h).
     static constexpr uint64_t DEFAULT_LEASE_MS = 30000; // default lease of a zone (see §4.6 bug 1).
@@ -158,6 +161,8 @@ namespace DGS
         PKT_PLAYER_STATS    = 43,
         // WHAT THE GAME KEEPS ABOUT A PLAYER (social -> persistence): uuid + bytes only the game understands.
         PKT_PLAYER_PROFILE  = 44,
+        // HOW MANY OF A THING the world has obtained (zone -> persistence): an increment (item_tally.h).
+        PKT_ITEM_TALLY      = 45,
 
         PKT_DISCONNECT      = 255
     };
@@ -445,7 +450,9 @@ namespace DGS
         ACTION_RELEASE = 11,
         /// ACT_APPEND: adds ONE record to the log of a place (log_entity.h). For what would be thousands of entities:
         /// dug ground. The payload is a log with a single record.
-        ACTION_APPEND  = 12
+        ACTION_APPEND  = 12,
+        /// ACT_OBTAIN: the player got some of a thing (item_tally.h). Only counted, in the world's total.
+        ACTION_OBTAIN  = 13
     };
 
     /// Una peticion de accion, del cliente a SU zona. No lleva uuid del objeto a proposito: quien
@@ -546,6 +553,7 @@ namespace DGS
         uint8_t  channel;        // ChatChannel (§3.7): local/guild/trade/global
         uint64_t seq;            // sequence number in the channel (GhostDelta-style fan-out, anti-replay)
         uint32_t timestampMs;    // message epoch (rate limit + moderation in the chat service)
+        uint64_t to;             // CHAT_FRIEND: a player; CHAT_ALLIANCE: a contract (law.h); CHAT_GUILD: the node writes it
     };
 
     // §3.7: chat channel. `local` does go through `zone_node` (spatial interest); the rest is routed by
@@ -555,7 +563,9 @@ namespace DGS
         CHAT_LOCAL  = 0,   // spatial interest (owning zone)
         CHAT_GUILD  = 1,   // guild membership (social node)
         CHAT_TRADE  = 2,   // economy (rate limit + moderation)
-        CHAT_GLOBAL = 3
+        CHAT_GLOBAL = 3,
+        CHAT_FRIEND = 4,   // one friend (social node)
+        CHAT_ALLIANCE = 5  // whoever is party to one active contract (social node)
     };
 
     // §3.7: kind of social delta (guild/party). The state is small and travels as EVENTS to the ONLINE

@@ -385,6 +385,7 @@ namespace DGS
         write<uint8_t>(data.channel);
         write<uint64_t>(data.seq);
         write<uint32_t>(data.timestampMs);
+        write<uint64_t>(data.to);
     }
 
     ChatMessage Packet::unpackChatMessage()
@@ -399,6 +400,7 @@ namespace DGS
         data.channel     = read<uint8_t>();
         data.seq         = read<uint64_t>();
         data.timestampMs = read<uint32_t>();
+        data.to          = (readPos + sizeof(uint64_t) <= buffer.size()) ? read<uint64_t>() : 0;   // older games do not send it
         return data;
     }
 

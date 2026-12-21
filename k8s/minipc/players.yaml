@@ -1,0 +1,60 @@
+# The player ports, published on the machine's own address with their usual numbers (k3s ServiceLB).
+# Separate Services so that the node ports (24424, 24430, 24431) stay inside. `Local` keeps the player's
+# address: login counts failures per address, and without it everybody would share one.
+---
+apiVersion: v1
+kind: Service
+metadata: { name: head-server-players, namespace: dgs }
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector: { app: head-server }
+  ports: [{ name: players, port: 24434, targetPort: 24434, protocol: TCP }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: social-players, namespace: dgs }
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector: { app: social }
+  ports: [{ name: players, port: 24440, targetPort: 24440, protocol: TCP }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: world-players, namespace: dgs }
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector: { app: world }
+  ports: [{ name: players, port: 24441, targetPort: 24441, protocol: TCP }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: login-players, namespace: dgs }
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector: { app: login }
+  ports: [{ name: players, port: 24443, targetPort: 24443, protocol: TCP }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: zone-node-players, namespace: dgs }
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector: { app: zone-node }
+  ports: [{ name: players, port: 24425, targetPort: 24425, protocol: UDP }]
+---
+# The zone and the validator ask the world node for the clock; the base policies only allow its side.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: to-world, namespace: dgs }
+spec:
+  podSelector:
+    matchExpressions: [{ key: app, operator: In, values: [zone-node, validador] }]
+  policyTypes: [Egress]
+  egress:
+    - to: [{ podSelector: { matchLabels: { app: world } } }]
+      ports: [{ protocol: TCP, port: 24431 }]

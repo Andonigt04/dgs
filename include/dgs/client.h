@@ -246,6 +246,7 @@ namespace DGS
         // Where the chat service is. A login response may say (`socialHost`/`socialPort`); otherwise
         // the environment does, which is what a node would use.
         std::string m_socialHost;
+        std::string m_worldHost;   ///< from the login answer ("worldHost"); empty = the head's address
         int         m_socialPort = 0;
         bool        m_socialUp   = false;
 

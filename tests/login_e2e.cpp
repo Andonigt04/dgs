@@ -7,6 +7,7 @@
 //   C. wrong password → 401; unknown user → 401 with the same body (no user enumeration).
 //   D. after a failure the account is locked for a while → 429 even with the right password.
 //   E. --add-user creates an account from stdin that can log in; the store survives a restart.
+//   G. the password can be changed only with the current one; --set-password does it for who forgot it.
 //   F. a body with quotes in the password is handled as data, not as JSON.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 #include "include/dgs/ticket.h"
@@ -77,6 +78,7 @@ int main(int argc, char** argv)
     g_store = std::string(mkdtemp(tmpl)) + "/accounts.db";
     setenv("DGS_CLUSTER_SECRET", "login-e2e-secret", 1);   // the login signs tickets with it; we verify
     setenv("DGS_UDP_MASTER", "login-e2e-master", 1);
+    setenv("WORLD_PUBLIC_HOST", "world.florem.net,192.168.0.22", 1);   // optional DNS: handed out as is
     unsetenv("DGS_TLS_CERT"); unsetenv("DGS_TLS_KEY"); unsetenv("DGS_PLAYER_TLS_CERT"); unsetenv("DGS_PLAYER_TLS_KEY");
 
     pid_t l = spawnLogin(bin);
@@ -101,6 +103,8 @@ int main(int argc, char** argv)
     check(ok1 && DGS::verifyTicket(field(ok1->body, "ticket"), now, who) && std::to_string(who) == s1,
           "B · the ticket verifies with the cluster secret and names that uuid");
     check(ok1 && field(ok1->body, "udpKey").size() == 64, "B · and a per-session UDP key comes with it");
+    check(ok1 && field(ok1->body, "worldHost") == "world.florem.net,192.168.0.22",
+          "B · WORLD_PUBLIC_HOST reaches the player as worldHost (name, then the IP fallback)");
 
     // ── C ──
     auto bad = post("/api/auth/login", creds("ana", "wrong one"));
@@ -120,8 +124,30 @@ int main(int argc, char** argv)
     auto ql = post("/api/auth/login", creds("quote_user", "pa\\\"ss word\\\"x"));
     check(q && q->status == 201 && ql && ql->status == 200, "F · quotes in a password are data, not JSON");
 
+    // ── G ──
+    auto change = [](const std::string& u, const std::string& p, const std::string& n) {
+        return post("/api/auth/password", "{\"username\":\"" + u + "\",\"password\":\"" + p + "\",\"newPassword\":\"" + n + "\"}"); };
+    post("/api/auth/register", creds("gil", "first password"));
+    auto g1 = change("gil", "first password", "short");
+    auto g2 = post("/api/auth/password", creds("gil", "first password"));
+    auto g3 = change("gil", "first password", "second password");
+    auto g4 = post("/api/auth/login", creds("gil", "second password"));
+    auto g5 = post("/api/auth/login", creds("gil", "first password"));
+    auto g6 = change("gil", "second password", "third password");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    auto g7 = change("gil", "first password", "third password");
+    check(g1 && g1->status == 400 && g2 && g2->status == 400, "G · a short new password, or none → 400");
+    check(g3 && g3->status == 200 && g4 && g4->status == 200 && g5 && g5->status == 401, "G · changed: the new one enters, the old one does not");
+    check(g6 && g6->status == 429, "G · a locked account cannot change it either");
+    check(g7 && g7->status == 401, "G · without the current one → 401");
+
     // ── E ──
     stop(l);
+    {
+        const std::string head = std::string("LOGIN_ACCOUNTS='") + g_store + "' '" + bin + "' --set-password ";
+        check(std::system(("echo 'operator reset' | " + head + "gil >/dev/null 2>&1").c_str()) == 0 &&
+              std::system(("echo 'operator reset' | " + head + "nobody >/dev/null 2>&1").c_str()) != 0, "G · --set-password, only for an account that exists");
+    }
     {
         const std::string cmd = std::string("echo 'operator pass 1' | LOGIN_ACCOUNTS='") + g_store + "' '" + bin + "' --add-user ops_user >/dev/null 2>&1";
         check(std::system(cmd.c_str()) == 0, "E · --add-user creates an account from stdin");
@@ -130,6 +156,8 @@ int main(int argc, char** argv)
     for (int i = 0; i < 50; ++i) { httplib::Client c("127.0.0.1", kPort); if (c.Get("/api/health")) break; std::this_thread::sleep_for(std::chrono::milliseconds(100)); }
     auto e1 = post("/api/auth/login", creds("ops_user", "operator pass 1"));
     auto e2 = post("/api/auth/login", creds("ana", "correct horse"));
+    auto g8 = post("/api/auth/login", creds("gil", "operator reset"));
+    check(g8 && g8->status == 200, "G · and that password survives the restart");
     check(e1 && e1->status == 200, "E · that account logs in");
     check(e2 && e2->status == 200 && field(e2->body, "session") == s1, "E · the store survived a restart (same uuid for ana)");
 

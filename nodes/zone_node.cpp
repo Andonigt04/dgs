@@ -1,3 +1,4 @@
+#include "include/dgs/item_tally.h"
 #include "include/dgs/player_stats.h"
 #include "include/dgs/log_entity.h"
 #include <unordered_set>
@@ -671,7 +672,15 @@ int main()
 
     const char* headHost  = DGS::envOr("HEAD_SERVER_HOST", "head-server");
     int         headPort  = std::atoi(DGS::envOr("HEAD_SERVER_PORT", "24424"));
-    const char* zoneAddr  = DGS::envOr("MY_POD_IP", "127.0.0.1");
+    // What players are told to send to. With ZONE_PUBLIC_HOST (the orchestrator sets it when the
+    // cluster has DGS_PUBLIC_DOMAIN) it is "zone-N.<domain>,<ip>": the name, and the IP as the fallback
+    // when DNS does not answer (host.h). Without it, the IP alone, as always.
+    const std::string zoneAnnounce = [] {
+        const std::string ip  = DGS::envOr("MY_POD_IP", "127.0.0.1");
+        const std::string pub = DGS::envOr("ZONE_PUBLIC_HOST", "");
+        return pub.empty() ? ip : pub + "," + ip;
+    }();
+    const char* zoneAddr  = zoneAnnounce.c_str();
     int         udpPort   = std::atoi(DGS::envOr("ZONE_UDP_PORT", "24425"));
     int32_t     threshold = std::atoi(DGS::envOr("GHOST_THRESHOLD", "1"));
 
@@ -929,6 +938,7 @@ int main()
     DGS::TCPSocket tcp_persistence;
     bool     persistenceUp = false;
     uint64_t lastPersistMs = 0;
+    DGS::ItemTally itemTally;               // what the players of this zone obtained, all together
     DGS::PlayerStatsCounter playerStats;   // play time, distance, pieces: what THIS zone accepted
     uint64_t lastStatsMs = 0;
     uint64_t lastLinkTryMs = 0;
@@ -1297,6 +1307,21 @@ int main()
                     std::cout << "[ZoneNode] ACCION RECHAZADA: " << a.actor << " esta baneado"
                               << std::endl;
                     statRejected++; continue;
+                }
+
+                // ONLY COUNTED: nothing in the world changes, so there is nothing to ask the validator.
+                if (a.action == DGS::ACTION_OBTAIN)
+                {
+                    DGS::ActionAck ack{};
+                    ack.requestId = a.requestId; ack.action = a.action;
+                    ack.accepted  = itemTally.add(a.actor, a.data, a.dataSize, nowMs()) ? 1 : 0;
+                    DGS::Packet pAck; pAck.pack(ack);
+                    std::vector<uint8_t> sealedAck;
+                    DGS::sealForUdp(pAck.getRawData(), pAck.getSize(), sealedAck);
+                    udp_zone_node.sendRaw(clientAddr, clientPort, sealedAck.data(), sealedAck.size());
+                    g_bytesTx += DGS::udpWireSize(pAck.getSize());
+                    if (!ack.accepted) statRejected++;
+                    continue;
                 }
 
                 if (a.action != DGS::ACTION_PLACE &&
@@ -2487,6 +2512,12 @@ int main()
                 if (!persistenceUp) spawnLink(/*doRestore*/ false);
                 else if (!playerStats.flush(now, [&](const DGS::PlayerStatsDelta& d) {
                              DGS::Packet p; p.packPlayerStats(d);
+                             if (!tcp_persistence.send(tcp_persistence.getSocketFD(), p.getRawData(), p.getSize())) return false;
+                             g_bytesTx += p.getSize();
+                             return true;
+                         }) ||
+                         !itemTally.flush(now, [&](const std::string& kind, uint64_t n) {
+                             DGS::Packet p; p.packItemTally(kind, n);
                              if (!tcp_persistence.send(tcp_persistence.getSocketFD(), p.getRawData(), p.getSize())) return false;
                              g_bytesTx += p.getSize();
                              return true;

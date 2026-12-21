@@ -9,7 +9,7 @@
 //                                                          DOES pass, or it would be a global drop, not
 //                                                          an anti-spam)
 //   3. it does not route the LOCAL channel, the zone does (counterpart: the guild channel DOES go out)
-//   4. it persists social deltas, BUT NOT chat            (counterpart: chat must not appear in persistence)
+//   4. it persists deltas and the chat it DELIVERED       (counterpart: what it dropped is not kept)
 //
 // Each rule alone is indistinguishable from a malfunction: "nothing arrives" passes (1), (3) and (4) at
 // once. The counterparts are what separate "it works" from "it is dead".
@@ -44,7 +44,8 @@ static const int kSocialPort = 21491;
 static const int kPersPort   = 21492;
 
 static std::atomic<bool> g_done{false};
-static std::atomic<int>  g_persChats{0};    // chats that reached persistence (must be 0)
+static std::atomic<int>  g_persChats{0};    // chats that reached persistence
+static std::atomic<bool> g_drop{false};      // the persistence node restarts: it hangs up, once
 static std::atomic<int>  g_persDeltas{0};   // social deltas persisted
 
 static void fakePersistence(std::atomic<bool>& ready)
@@ -61,6 +62,7 @@ static void fakePersistence(std::atomic<bool>& ready)
         timeval tv{}; tv.tv_usec = 200000;
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         while (!g_done) {
+            if (g_drop.exchange(false)) break;
             const int n = s.receive(fd, buf, sizeof(buf));
             if (n <= 0) continue;
             DGS::Packet r; r.setBuffer(buf, n);
@@ -232,8 +234,48 @@ int main(int argc, char** argv)
 
         std::this_thread::sleep_for(std::chrono::milliseconds(400));
         check(g_persDeltas.load() >= 1, "the social delta DOES reach persistence");
-        // (4b) ...and chat does NOT. This is the pair that says persistence is selective, not a mirror.
-        check(g_persChats.load() == 0, "chats are NOT persisted (selective persistence)");
+        // (4b) The chat it delivered is kept (the website reads it); the spam and the local one are not.
+        check(g_persChats.load() == 6, "the 6 chats delivered are persisted, the dropped ones are not");
+
+        // (5) FRIENDS: only between friends, and only that friend hears it.
+        while (receiveType(A, 100, rec) != -1) {}
+        while (receiveType(B, 100, rec) != -1) {}
+        while (receiveType(C, 100, rec) != -1) {}
+        auto whisper = [](DGS::TCPSocket& s, uint32_t from, uint64_t to, uint8_t channel) {
+            DGS::ChatMessage m{}; m.uuid = from; m.to = to; m.channel = channel;
+            std::snprintf(m.text, sizeof(m.text), "psst");
+            DGS::Packet pm; pm.pack(m); s.send(s.getSocketFD(), pm.getRawData(), pm.getSize());
+        };
+        whisper(A, 1, 3, DGS::CHAT_FRIEND);
+        check(receiveType(C, 500, rec) == -1, "somebody who is not your friend cannot whisper to you");
+        for (auto [x, y] : { std::pair<uint32_t, uint32_t>{ 1, 3 }, { 3, 1 } }) {
+            DGS::SocialDelta fr{}; fr.kind = DGS::SOCIAL_FRIEND_ADD; fr.targetUuid = x; fr.scopeUuid = y;
+            DGS::Packet pf; pf.pack(fr); A.send(A.getSocketFD(), pf.getRawData(), pf.getSize());
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        while (receiveType(B, 100, rec) != -1) {}
+        while (receiveType(C, 100, rec) != -1) {}
+        whisper(A, 1, 3, DGS::CHAT_FRIEND);
+        check(receiveType(C, 1500, rec) == DGS::PKT_CHAT && rec.unpackChatMessage().to == 3, "a friend hears the whisper");
+        check(receiveType(B, 400, rec) == -1, "and nobody else does");
+
+        // (7) Persistence restarts. What is said (and decided) afterwards still has to be kept: before, the
+        //     node never connected again and every guild, friendship and ban from then on was lost in silence.
+        {
+            const int before = g_persChats.load();
+            g_drop = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(700));
+            for (int i = 0; i < 3; ++i) { sendChat(A, 1, DGS::CHAT_GLOBAL, "after"); std::this_thread::sleep_for(std::chrono::milliseconds(550)); }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+            check(g_persChats.load() == before + 3, "after persistence restarts, nothing that follows is lost");
+            while (receiveType(B, 100, rec) != -1) {}
+            while (receiveType(C, 100, rec) != -1) {}
+        }
+
+        // (6) ALLIANCES: a contract that does not exist is nobody's conversation.
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        whisper(A, 1, 12345, DGS::CHAT_ALLIANCE);
+        check(receiveType(C, 400, rec) == -1 && receiveType(B, 200, rec) == -1, "no contract, no alliance chat");
         std::printf("    persistence  ·  deltas %d  ·  chats %d\n",
                     g_persDeltas.load(), g_persChats.load());
     }

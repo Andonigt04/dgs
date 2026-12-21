@@ -1,3 +1,4 @@
+#include "include/dgs/host.h"
 #include "include/dgs/client.h"
 #include "include/dgs/os_socket.h"   // + TCP_INFO en Linux: el RTT que mide el kernel (ver Client::stats)
 
@@ -57,6 +58,9 @@ namespace DGS
         const std::string sh = jsonString(body, "socialHost");
         const uint32_t    sp = jsonNumber(body, "socialPort");
         if (!sh.empty() && sp != 0) { m_socialHost = sh; m_socialPort = (int)sp; }
+        // The world node by its OWN name: dialled as the head's name, its certificate (which carries
+        // only its own name and IP) would not match. Absent = the head's address, as before.
+        m_worldHost = jsonString(body, "worldHost");
 
         // THE WORLD CLOCK, shared: orbits (so day and night), weather fronts and tides are analytic
         // functions of the engine's time, so every client must advance the same number.
@@ -130,22 +134,31 @@ namespace DGS
         const std::string body = "{\"email\":\"" + esc(username) + "\",\"password\":\"" + esc(password) + "\"}";
         const char* ca = std::getenv("DGS_PLAYER_TLS_CA");
         if (!ca || !*ca) ca = std::getenv("DGS_TLS_CA");
-        httplib::Result res;
-        if (ca && *ca)
-        {
-            httplib::SSLClient api(apiHost, apiPort);
-            api.set_ca_cert_path(ca);
-            api.enable_server_certificate_verification(true);
-            api.set_connection_timeout(5, 0);
-            res = api.Post("/api/auth/login", body, "application/json");
-        }
-        else
-        {
+        if (!ca || !*ca)
             std::cerr << "[Client] ⚠ no CA (DGS_PLAYER_TLS_CA): logging in over PLAIN HTTP -- the password "
                          "travels in clear (dev clusters only)" << std::endl;
-            httplib::Client api(apiHost, apiPort);
-            api.set_connection_timeout(5, 0);
-            res = api.Post("/api/auth/login", body, "application/json");
+        // A host spec with fallbacks (host.h): the next candidate only when this one did not ANSWER. A
+        // wrong password is an answer, and asking the fallback again would only count a second failure.
+        httplib::Result res;
+        for (const std::string& h : hostCandidates(apiHost))
+        {
+            if (ca && *ca)
+            {
+                httplib::SSLClient api(h, apiPort);
+                api.set_ca_cert_path(ca);
+                api.enable_server_certificate_verification(true);
+                api.set_connection_timeout(5, 0);
+                res = api.Post("/api/auth/login", body, "application/json");
+            }
+            else
+            {
+                httplib::Client api(h, apiPort);
+                api.set_connection_timeout(5, 0);
+                res = api.Post("/api/auth/login", body, "application/json");
+            }
+            if (res) break;
+            std::cerr << "[Client] login at " << h << ":" << apiPort << " did not answer ("
+                      << httplib::to_string(res.error()) << ")" << std::endl;
         }
 
         if (!res || res->status != 200)
@@ -230,7 +243,8 @@ namespace DGS
         m_recvThread = std::thread(&Client::recvLoop, this);
         m_udpThread  = std::thread(&Client::udpLoop,  this);
         if (m_socialUp) m_socialThread = std::thread(&Client::socialLoop, this);
-        startWorldClock(DGS::envOr("WORLD_HOST", headHost.c_str()), std::atoi(DGS::envOr("WORLD_PLAYER_PORT", "24441")));
+        startWorldClock(DGS::envOr("WORLD_HOST", m_worldHost.empty() ? headHost.c_str() : m_worldHost.c_str()),
+                        std::atoi(DGS::envOr("WORLD_PLAYER_PORT", "24441")));
 
         return true;
     }

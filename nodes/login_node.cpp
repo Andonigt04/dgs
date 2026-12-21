@@ -19,8 +19,12 @@
 //
 //   POST /api/auth/login     {"email"|"username": "...", "password": "..."}  → 200 {session, keys…} | 401 | 429
 //   POST /api/auth/register  same body → 201 | 409 | 400   (only with LOGIN_OPEN_REGISTRATION=1)
+//   POST /api/auth/password  {name, "password": the current one, "newPassword"} → 200 | 400 | 401 | 429. Tickets
+//                            already given out live on until they expire (12 h at most).
 //   GET  /api/health
 //   login_node --add-user <name>     (password on stdin) — the operator's way to create an account
+//   login_node --set-password <name> (new password on stdin) — for who forgot it. A login node that is running keeps
+//                            its accounts in memory: restart it afterwards (k8s/minipc/deploy.sh password does)
 //
 // TLS: HTTPS with DGS_PLAYER_TLS_CERT/KEY (else DGS_TLS_CERT/KEY). Without a certificate it serves
 // plain HTTP and says so loudly — passwords then travel in clear: dev clusters only.
@@ -154,6 +158,20 @@ namespace
             if (!save()) { m_acc.erase(name); return 3; }
             return 0;
         }
+        /// Changes the password, only if the stored one is still `was` (another change may have come first).
+        /// 0 = changed; 1 = no such account, or it changed meanwhile; 2 = invalid; 3 = could not write.
+        int setPassword(const std::string& name, const std::string& was, const std::string& pw)
+        {
+            if (pw.size() < 8 || pw.size() > 256) return 2;
+            const std::string hash = makeHash(pw);
+            if (hash.empty()) return 3;
+            std::lock_guard<std::mutex> g(m_mtx);
+            auto it = m_acc.find(name);
+            if (it == m_acc.end() || it->second.hash != was) return 1;
+            it->second.hash = hash;
+            if (!save()) { it->second.hash = was; return 3; }
+            return 0;
+        }
         static bool validName(const std::string& n)
         {
             if (n.size() < 3 || n.size() > 64) return false;
@@ -271,6 +289,16 @@ int main(int argc, char** argv)
         return r == 0 ? 0 : 1;
     }
 
+    if (argc >= 3 && std::strcmp(argv[1], "--set-password") == 0) {
+        std::string pw;
+        std::getline(std::cin, pw);
+        Account acc;
+        const int r = store.find(argv[2], acc) ? store.setPassword(argv[2], acc.hash, pw) : 1;
+        std::fprintf(stderr, r == 0 ? "password of '%s' changed\n" : r == 1 ? "there is no account '%s'\n"
+                     : r == 2 ? "invalid password for '%s' (8..256 chars)\n" : "could not write the store for '%s'\n", argv[2]);
+        return r == 0 ? 0 : 1;
+    }
+
     DGS::Metrics::init("login");
     auto& mOk     = DGS::Metrics::Registry::get().counter("dgs_login_ok_total", "Successful logins");
     auto& mFail   = DGS::Metrics::Registry::get().counter("dgs_login_failed_total", "Failed logins (bad name or password)");
@@ -339,6 +367,10 @@ int main(int argc, char** argv)
         if (!ticket.empty()) body += ",\"ticket\":\"" + ticket + "\"";
         body += ",\"socialHost\":\"" + std::string(DGS::envOr("SOCIAL_PUBLIC_HOST", DGS::envOr("SOCIAL_HOST", "127.0.0.1"))) + "\"";
         body += ",\"socialPort\":" + std::string(DGS::envOr("SOCIAL_PLAYER_PORT", "24440"));
+        // Where the world node answers players, when it is not at the head's address (its own DNS
+        // name, "world.florem.net,<ip>"). Not set = not sent: the client uses the head's address.
+        if (const char* wh = std::getenv("WORLD_PUBLIC_HOST"); wh && *wh)
+            body += ",\"worldHost\":\"" + std::string(wh) + "\"";
         body += ",\"worldEpochMs\":" + std::to_string(epoch);
         body += ",\"serverNowMs\":" + std::to_string(wallMs());
         body += ",\"worldTimeScale\":" + std::to_string(envD("WORLD_TIME_SCALE", 1.0));
@@ -360,6 +392,25 @@ int main(int argc, char** argv)
         if (r != 0) throttle.fail(req.remote_addr, "\x01register");   // counts toward the IP window
         res.status = r == 0 ? 201 : r == 1 ? 409 : r == 2 ? 400 : 500;
         res.set_content(r == 0 ? "{\"ok\":true}" : "{\"error\":\"refused\"}", "application/json");
+    });
+
+    api->Post("/api/auth/password", [&](const httplib::Request& req, httplib::Response& res) {
+        auto say = [&res](int status, const char* body) { res.status = status; res.set_content(body, "application/json"); };
+        std::string name, pw, next;
+        if (!credentials(req, name, pw) || !jsonField(req.body, "newPassword", next)) return say(400, "{\"error\":\"bad request\"}");
+        // The same guard as the login: this is another place where a password could be guessed.
+        if (throttle.ipBlocked(req.remote_addr) || throttle.accountLockedMs(name) > 0) { mThrott.inc(); return say(429, "{\"error\":\"too many attempts\"}"); }
+        Account acc;
+        const bool known = store.find(name, acc);
+        if (!(known ? checkHash(pw, acc.hash) : (dummyWork(pw), false))) {
+            throttle.fail(req.remote_addr, name);
+            mFail.inc();
+            return say(401, "{\"error\":\"invalid credentials\"}");
+        }
+        throttle.ok(name);
+        const int r = store.setPassword(name, acc.hash, next);
+        if (r == 0) std::cout << "[Login] " << name << " changed the password" << std::endl;
+        if (r == 0) say(200, "{\"ok\":true}"); else say(r == 1 ? 409 : r == 2 ? 400 : 500, "{\"error\":\"refused\"}");
     });
 
     api->Get("/api/health", [](const httplib::Request&, httplib::Response& res) { res.set_content("{\"ok\":true}", "application/json"); });

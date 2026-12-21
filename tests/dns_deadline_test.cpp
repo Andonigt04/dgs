@@ -12,8 +12,18 @@
 //   C. Once the background lookup finished, connect("other.slow", 300) — first attempt fails in time —
 //      and a later attempt succeeds immediately from the cache.
 //   D. A numeric address never waits on the resolver (the slow path is not even called).
+//
+// Host specs with fallbacks (host.h, 21-12: "si algo pasa con dns tiene que tener opcion de fallback").
+// A name ending in ".bad" does not exist; one ending in ".good" resolves at once to the loopback.
+//   E. hostCandidates / publicName parse and build what the cluster announces.
+//   F. TCP "x.bad,127.0.0.1" connects through the fallback, at once; "x.bad" alone does not.
+//   G. UDP to a name (zones announced as zone-N.<domain>) arrives: the first send to a new name may
+//      ride the fallback, later ones the cached name; "x.bad,127.0.0.1" arrives; "x.bad" alone is
+//      refused (not sent to 0.0.0.0).
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 #include "include/dgs/network.h"
+#include "include/dgs/host.h"
+#include "include/dgs/os_socket.h"
 
 #include <dlfcn.h>
 #include <netdb.h>
@@ -40,6 +50,11 @@ extern "C" int getaddrinfo(const char* node, const char* service, const struct a
             if (hints && (hints->ai_flags & AI_NUMERICHOST)) return EAI_NONAME;   // not a literal
             ++g_slowCalls;
             std::this_thread::sleep_for(std::chrono::seconds(2));
+            return real("127.0.0.1", service, hints, res);
+        }
+        if (n > 4 && std::strcmp(node + n - 4, ".bad") == 0) return EAI_NONAME;
+        if (n > 5 && std::strcmp(node + n - 5, ".good") == 0) {
+            if (hints && (hints->ai_flags & AI_NUMERICHOST)) return EAI_NONAME;
             return real("127.0.0.1", service, hints, res);
         }
     }
@@ -103,6 +118,49 @@ int main()
         DGS::TCPSocket c;
         const double s = timed([&] { return c.connect("127.0.0.1", port, 300); }, ok);
         check(ok && s < 0.2 && g_slowCalls.load() == before, "D · a numeric address never waits on the resolver");
+    }
+
+    // ── E ──
+    {
+        const auto c = DGS::hostCandidates(" login.florem.net , 192.168.0.22,,");
+        check(c.size() == 2 && c[0] == "login.florem.net" && c[1] == "192.168.0.22",
+              "E · a host spec splits into its candidates, spaces and empty entries dropped");
+        check(DGS::hostCandidates("127.0.0.1").size() == 1, "E · a plain address is a list of one (nothing changes)");
+        check(DGS::publicName("zone-2", "florem.net", "10.0.0.7") == "zone-2.florem.net,10.0.0.7" &&
+              DGS::publicName("zone-2", "", "10.0.0.7") == "10.0.0.7",
+              "E · publicName: name + IP fallback with a domain, the IP alone without one");
+    }
+    // ── F ──
+    {
+        DGS::TCPSocket c;
+        const double s = timed([&] { return c.connect("nothere.bad,127.0.0.1", port, 2000); }, ok);
+        std::printf("    broken name with fallback: %s in %.3f s\n", ok ? "ok" : "failed", s);
+        check(ok && s < 0.5, "F · TCP: a name DNS does not know falls back to the IP, at once");
+        DGS::TCPSocket d;
+        check(!d.connect("nothere.bad", port, 500), "F · counter-proof: the broken name alone does not connect");
+    }
+    // ── G ──
+    {
+        DGS::UDPSocket rx, tx;
+        const int up = 21772;
+        check(rx.bind(up), "G · UDP receiver bound");
+        DGS::os::setTimeoutMs(rx.getSocketFD(), SO_RCVTIMEO, 20);   // a lost datagram must not hang the test
+        auto arrives = [&](const std::string& to) {
+            const uint8_t msg[4] = {1, 2, 3, 4};
+            if (!tx.send(to, up, msg, sizeof msg)) return false;
+            uint8_t buf[64]; std::string from; int fromPort = 0;
+            for (int i = 0; i < 50; ++i) {
+                if (rx.receive(buf, sizeof buf, from, fromPort) == 4) return true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            return false;
+        };
+        check(arrives("zone-1.good,127.0.0.1"), "G · UDP to name+fallback arrives (first send)");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));   // the lookup lands in the cache
+        check(arrives("zone-1.good"), "G · UDP to a NAME alone arrives (resolved from the cache, no wait)");
+        check(arrives("zone-1.bad,127.0.0.1"), "G · UDP: a broken name falls back to the IP");
+        const uint8_t m[1] = {0};
+        check(!tx.send("zone-1.bad", up, m, 1), "G · UDP: a broken name alone is refused, not sent to 0.0.0.0");
     }
 
     done = true;

@@ -19,6 +19,7 @@
 #include "include/dgs/ticket.h"
 #include "include/dgs/metrics.h"
 #include "include/dgs/network.h"
+#include "include/dgs/store_link.h"
 #include "include/dgs/event_loop.h"
 #include "include/dgs/packet.h"
 #include "include/dgs/auth.h"
@@ -103,10 +104,9 @@ static void broadcast(int fd, DGS::TCPSocket& s, const std::set<int>& subscriber
 
 /// Who is on the other end of each player connection, learned from what they say.
 ///
-/// A chat message carries its sender's uuid, so a connection that has SPOKEN is identified. One that
-/// has only listened is not, and does not receive guild chat until it says something — erring towards
-/// silence on purpose (a leak is worse than a missed message). An identify packet on connect would be
-/// the complete answer. See docs/history/2026-09-07-guild-chat-leak.md
+/// Their ticket says it on connecting. Without one (no cluster secret), a connection that has SPOKEN is
+/// identified by its chat; one that has only listened is not, and does not receive a guild's chat until it
+/// says something — erring towards silence on purpose (a leak is worse than a missed message). See docs/history/2026-09-07-guild-chat-leak.md
 static std::map<int, uint32_t> g_fdUuid;
 
 /// Do these two share a guild? Scanned rather than indexed: a guild list is small and this runs once
@@ -129,18 +129,47 @@ static void broadcastToPlayers(int fd, DGS::TCPSocket& s, const std::set<int>& s
         if (sub != fd && !gate.isNode(sub)) s.send(sub, raw, n);
 }
 
-/// Chat that only some players may hear. `GUILD` is the one channel here whose audience is not
-/// everybody: sending it to everybody is a privacy leak, not a bandwidth question.
-static void broadcastToGuild(int fd, DGS::TCPSocket& s, const std::set<int>& subscribers,
-                             const DGS::AuthGate& gate, const SocialState& st, uint32_t from,
+/// Is this player party to the contract, in person or through their guild?
+static bool inContract(const SocialState& st, const DGS::Law::Contract& c, uint32_t who)
+{
+    const uint32_t guild = st.graph.guildOf(who);
+    for (const auto& p : c.parties)
+        if ((p.kind == DGS::Law::PARTY_PLAYER && p.id == who) || (p.kind == DGS::Law::PARTY_GUILD && guild && p.id == guild)) return true;
+    return false;
+}
+
+/// WHO TAKES PART in a conversation that is not everybody's, the speaker included: the same question
+/// decides who may speak in it and who hears it.
+static bool takesPart(const SocialState& st, const DGS::ChatMessage& c, uint32_t who)
+{
+    switch (c.channel)
+    {
+        case DGS::CHAT_GUILD:  return sharesGuild(st, c.uuid, who);
+        case DGS::CHAT_FRIEND:
+        {
+            auto f = st.graph.friends.find(c.uuid);
+            return (who == c.uuid || who == c.to) && f != st.graph.friends.end() && f->second.count((uint32_t)c.to);
+        }
+        case DGS::CHAT_ALLIANCE:
+        {
+            auto it = st.law.contracts().find(c.to);
+            return it != st.law.contracts().end() && it->second.state == DGS::Law::ACTIVE && inContract(st, it->second, who);
+        }
+        default: return true;
+    }
+}
+
+/// Chat that only some players may hear: sending it to everybody is a privacy leak, not a bandwidth question.
+static void broadcastToParty(int fd, DGS::TCPSocket& s, const std::set<int>& subscribers,
+                             const DGS::AuthGate& gate, const SocialState& st, const DGS::ChatMessage& c,
                              const uint8_t* raw, size_t n)
 {
     for (int sub : subscribers)
     {
         if (sub == fd || gate.isNode(sub)) continue;
         auto it = g_fdUuid.find(sub);
-        if (it == g_fdUuid.end()) continue;              // never spoken: we cannot know, so we do not send
-        if (!sharesGuild(st, from, it->second)) continue;
+        if (it == g_fdUuid.end()) continue;              // no ticket and never spoken: we cannot know, so we do not send
+        if (!takesPart(st, c, it->second)) continue;
         s.send(sub, raw, n);
     }
 }
@@ -254,7 +283,7 @@ static std::set<uint32_t> audienceOf(const SocialState& st, const std::vector<DG
 /// Applies a social delta (through the graph's one `apply`), fans it out with a seq (§3.7) and writes
 /// it through to persistence. Every delta — a node's, or one a player's request produced — comes here.
 static void commitDelta(DGS::TCPSocket& s, const std::set<int>& subscribers, int fromFd,
-                        DGS::SocialDelta d, SocialState& st, DGS::TCPSocket& persistence)
+                        DGS::SocialDelta d, SocialState& st, DGS::StoreLink& persistence)
 {
     d.seq = ++st.seqByChannel[DGS::PKT_SOCIAL_DELTA];
 
@@ -302,7 +331,7 @@ static void commitDelta(DGS::TCPSocket& s, const std::set<int>& subscribers, int
     }
 
     // Write-through of guild/economy state → persistance_node (best-effort; if it is down we go on).
-    persistence.send(persistence.getSocketFD(), out.getRawData(), out.getSize());
+    persistence.send(out);
 
     std::cout << "[Social] delta kind=" << (int)d.kind
               << " target=" << d.targetUuid << " scope=" << d.scopeUuid
@@ -311,25 +340,25 @@ static void commitDelta(DGS::TCPSocket& s, const std::set<int>& subscribers, int
 
 // A node's delta (privileged: the node port, behind the cluster secret).
 static void applySocialDelta(DGS::TCPSocket& s, const std::set<int>& subscribers,
-                             int fd, DGS::Packet& p, SocialState& st, DGS::TCPSocket& persistence)
+                             int fd, DGS::Packet& p, SocialState& st, DGS::StoreLink& persistence)
 {
     commitDelta(s, subscribers, fd, p.unpackSocialDelta(), st, persistence);
 }
 
 static void commitGuildInfo(DGS::TCPSocket& s, const std::set<int>& subscribers,
-                            const DGS::Social::GuildInfo& g, SocialState& st, DGS::TCPSocket& persistence)
+                            const DGS::Social::GuildInfo& g, SocialState& st, DGS::StoreLink& persistence)
 {
     st.graph.apply(g);
     DGS::Packet out; DGS::Social::packGuildInfo(out, g);
     toNodes(s, subscribers, -1, out);
     toPlayers(s, subscribers, out, [](uint32_t) { return true; });   // a guild's NAME is public
-    persistence.send(persistence.getSocketFD(), out.getRawData(), out.getSize());
+    persistence.send(out);
 }
 
 /// A contract as it now stands: to its parties (and nodes), and written through. `extra` are players
 /// who must hear it although they are no longer in its audience (a member who just left a guild).
 static void commitContract(DGS::TCPSocket& s, const std::set<int>& subscribers, uint64_t id,
-                           SocialState& st, DGS::TCPSocket& persistence)
+                           SocialState& st, DGS::StoreLink& persistence)
 {
     const DGS::Law::Contract* c = st.law.contract(id);
     if (!c) return;
@@ -337,19 +366,19 @@ static void commitContract(DGS::TCPSocket& s, const std::set<int>& subscribers, 
     const std::set<uint32_t> who = audienceOf(st, c->parties);
     toNodes(s, subscribers, -1, out);
     toPlayers(s, subscribers, out, [&](uint32_t u) { return who.count(u) != 0; });
-    persistence.send(persistence.getSocketFD(), out.getRawData(), out.getSize());
+    persistence.send(out);
     std::cout << "[Social] law contract " << id << " state=" << (int)c->state
               << " records=" << c->records.size() << " (" << out.getSize() << " B)" << std::endl;
 }
 
 static void commitTemplate(DGS::TCPSocket& s, const std::set<int>& subscribers,
-                           const DGS::Law::Template& t, SocialState& st, DGS::TCPSocket& persistence)
+                           const DGS::Law::Template& t, SocialState& st, DGS::StoreLink& persistence)
 {
     DGS::Packet out; DGS::Law::packTemplate(out, t);
     const std::set<uint32_t> who = audienceOf(st, { t.owner });
     toNodes(s, subscribers, -1, out);
     toPlayers(s, subscribers, out, [&](uint32_t u) { return who.count(u) != 0; });
-    persistence.send(persistence.getSocketFD(), out.getRawData(), out.getSize());
+    persistence.send(out);
 }
 
 /// What a player is told once its ticket says who it is: its own corner of the plane.
@@ -382,7 +411,7 @@ static void sendPlayerState(DGS::TCPSocket& s, int fd, uint32_t me, const Social
 /// named in `actor`). The node decides by social_graph.h / law.h, applies what changed, tells whoever
 /// it concerns and answers THIS request — ok, or the reason it was refused.
 static void handleRequest(DGS::TCPSocket& s, const std::set<int>& subscribers, int fd, DGS::Packet& p,
-                          SocialState& st, DGS::TCPSocket& persistence)
+                          SocialState& st, DGS::StoreLink& persistence)
 {
     namespace S = DGS::Social; namespace L = DGS::Law;
     S::Request r;
@@ -489,7 +518,7 @@ static void handleRequest(DGS::TCPSocket& s, const std::set<int>& subscribers, i
 
 // Chat service: per-channel routing + per-uuid rate limit + ordering seq (§3.7).
 static void handleChat(DGS::TCPSocket& s, const std::set<int>& subscribers, const DGS::AuthGate& gate,
-                       int fd, DGS::Packet& p, SocialState& st)
+                       int fd, DGS::Packet& p, SocialState& st, DGS::StoreLink& persistence)
 {
     auto c = p.unpackChatMessage();
 
@@ -509,15 +538,22 @@ static void handleChat(DGS::TCPSocket& s, const std::set<int>& subscribers, cons
 
     // Local channel → routed by the zone through spatial interest; the rest by subscription here (§3.7).
     if (c.channel == DGS::CHAT_LOCAL) return;   // the owning zone emits it, not the social node
+    if (c.channel > DGS::CHAT_ALLIANCE || !c.text[0]) return;
+    if (auto b = st.banned.find(c.uuid); b != st.banned.end() && (b->second.first == 0 || now < b->second.first)) return;
+    if (c.channel == DGS::CHAT_GUILD) c.to = st.graph.guildOf(c.uuid);
+    else if (c.channel == DGS::CHAT_TRADE || c.channel == DGS::CHAT_GLOBAL) c.to = 0;
+    if (!takesPart(st, c, c.uuid)) return;      // not their guild, friend or alliance
 
     c.seq = ++st.seqByChannel[DGS::PKT_CHAT];
     c.timestampMs = (uint32_t)std::time(nullptr);
 
     DGS::Packet out; out.pack(c);
-    if (c.channel == DGS::CHAT_GUILD)
-        broadcastToGuild(fd, s, subscribers, gate, st, c.uuid, out.getRawData(), out.getSize());
-    else
+    if (c.channel == DGS::CHAT_TRADE || c.channel == DGS::CHAT_GLOBAL)
         broadcastToPlayers(fd, s, subscribers, gate, out.getRawData(), out.getSize());
+    else
+        broadcastToParty(fd, s, subscribers, gate, st, c, out.getRawData(), out.getSize());
+    // Kept for some days: the website shows these same conversations (persistance_node, survival-api).
+    persistence.send(out);
 
     std::cout << "[Social] chat channel=" << (int)c.channel << " uuid=" << c.uuid
               << " seq=" << c.seq << std::endl;
@@ -525,7 +561,7 @@ static void handleChat(DGS::TCPSocket& s, const std::set<int>& subscribers, cons
 
 // Account action (ban/permissions): applied here and forwarded to every connected zone.
 static void handleAccount(DGS::TCPSocket& s, const std::set<int>& subscribers,
-                          int fd, DGS::Packet& p, SocialState& st, DGS::TCPSocket& persistence)
+                          int fd, DGS::Packet& p, SocialState& st, DGS::StoreLink& persistence)
 {
     auto a = p.unpackAccountAction();
 
@@ -542,7 +578,7 @@ static void handleAccount(DGS::TCPSocket& s, const std::set<int>& subscribers,
 
     DGS::Packet out; out.pack(a);
     broadcast(fd, s, subscribers, out.getRawData(), out.getSize());
-    persistence.send(persistence.getSocketFD(), out.getRawData(), out.getSize());
+    persistence.send(out);
 
     std::cout << "[Social] account action=" << (int)a.action
               << " target=" << a.targetUuid << (a.action == DGS::ACC_BAN ? " BAN" : "") << std::endl;
@@ -570,7 +606,7 @@ int main()
     //
     // The connect happens on a WORKER, with a deadline, so a slow or unresolvable PERSISTENCE_HOST
     // never keeps the epoll loop from accepting. See docs/history/2026-09-04-blocking-connect-dns.md
-    DGS::TCPSocket persistence;
+    DGS::StoreLink persistence;
     const char* persHost = DGS::envOr("PERSISTENCE_HOST", "persistence");
     int         persPort = std::atoi(DGS::envOr("PERSISTENCE_PORT", "24429"));
 
@@ -675,6 +711,7 @@ int main()
             std::cerr << "[Social] persistence did not answer in " << restoreDeadlineMs
                       << " ms -> serving WITHOUT restored state (bans may be missing)" << std::endl;
             restoreMerged = true;
+            persistence.start(persHost, persPort, nullptr);
         }
 
         if (!restoreMerged && !linkPending.load())
@@ -683,7 +720,7 @@ int main()
             std::vector<DGS::Packet> pending;
             { std::lock_guard<std::mutex> lk(linkMtx);
               pending.swap(restorePackets);   // swap, not move: restorePackets is left defined-empty
-              if (linkReady) { persistence = std::move(*linkReady); linkReady.reset(); } }
+              persistence.start(persHost, persPort, std::move(linkReady)); }
 
             int applied = 0;
             for (auto& p : pending)
@@ -791,11 +828,12 @@ int main()
                             if (DGS::unpackPlayerAuth(p, ticket, &profile) && DGS::verifyTicket(ticket, (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(), who))
                             {
                                 players.bindIdentity(fd, who);
+                                g_fdUuid[fd] = who;
                                 sendPlayerState(socialSocket, fd, who, st);   // now we know whose corner to send
                                 if (!profile.empty())
                                 {
                                     DGS::Packet out; out.packPlayerProfile(who, profile);
-                                    persistence.send(persistence.getSocketFD(), out.getRawData(), out.getSize());
+                                    persistence.send(out);
                                 }
                             }
                             else
@@ -848,7 +886,7 @@ int main()
                         switch (t)
                         {
                             case DGS::PKT_SOCIAL_DELTA: applySocialDelta(socialSocket, subscribers, fd, p, st, persistence); break;
-                            case DGS::PKT_CHAT:         handleChat(socialSocket, subscribers, gate, fd, p, st); break;
+                            case DGS::PKT_CHAT:         handleChat(socialSocket, subscribers, gate, fd, p, st, persistence); break;
                             case DGS::PKT_ACCOUNT:      handleAccount(socialSocket, subscribers, fd, p, st, persistence); break;
                             case DGS::PKT_SOCIAL_REQUEST: handleRequest(socialSocket, subscribers, fd, p, st, persistence); break;
                             default: break;

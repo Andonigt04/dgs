@@ -45,6 +45,20 @@ int main()
         0, 50, 0, 50, 0, 50, 24426, "head-server", "24424", "10.0.0.7");
     CHECK(env == env2, "env is deterministic");
 
+    // 1b) Optional DNS (DGS_PUBLIC_DOMAIN): off = no ZONE_PUBLIC_HOST at all (announced by IP, as
+    //     before); on = "zone-N.<domain>" for the node "zone-node-N", in BOTH backends' env.
+    unsetenv("DGS_PUBLIC_DOMAIN");
+    CHECK(DGS::Orchestrator::zonePublicHost("zone-node-3").empty(), "no domain -> no public name");
+    for (const auto& kv : env) CHECK(kv.rfind("ZONE_PUBLIC_HOST=", 0) != 0, "no domain -> env without ZONE_PUBLIC_HOST");
+    setenv("DGS_PUBLIC_DOMAIN", "florem.net", 1);
+    const std::string pub = DGS::Orchestrator::zonePublicHost("zone-node-3");
+    CHECK(pub == "zone-3.florem.net", "domain -> zone-node-3 is zone-3.florem.net");
+    const auto envDns = DGS::Orchestrator::zoneSpawnEnv(0, 50, 0, 50, 0, 50, 24426, "head-server", "24424",
+                                                        "10.0.0.7", "1.0", "1.0", "1.0", pub);
+    CHECK(std::set<std::string>(envDns.begin(), envDns.end()).count("ZONE_PUBLIC_HOST=zone-3.florem.net"),
+          "domain -> ZONE_PUBLIC_HOST in the zone's env");
+    unsetenv("DGS_PUBLIC_DOMAIN");
+
     // 2) Backend resolution from the environment.
     setenv("DGS_SPAWN_BACKEND", "local", 1);
     CHECK(DGS::resolveSpawnBackend() == DGS::SpawnBackend::SPAWN_LOCAL, "backend=local");

@@ -1,0 +1,181 @@
+# The whole cluster on ONE k3s machine of the local network (the test server), as changes over the base
+# manifests. Rendered and applied by ./deploy.sh. The machine's address is written here and in players.yaml.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../namespace.yaml
+  - ../tls/certificates.yaml
+  - ../mongodb/service.yaml
+  - ../mongodb/statefulset.yaml
+  - ../head-server/rbac.yaml
+  - ../head-server/deployment.yaml
+  - ../head-server/service.yaml
+  # zone-node/hpa.yaml is left out: a second replica would own the SAME chunks as the first.
+  - ../zone-node/deployment.yaml
+  - ../zone-node/service.yaml
+  - ../validador/deployment.yaml
+  - ../validador/service.yaml
+  - ../persistence/deployment.yaml
+  - ../persistence/service.yaml
+  - ../social/deployment.yaml
+  - ../social/service.yaml
+  - ../world/deployment.yaml
+  - ../world/service.yaml
+  - ../login/deployment.yaml
+  - ../login/service.yaml
+  - ../network/policies.yaml
+  - ../monitoring/prometheus.yaml
+  - ../monitoring/grafana.yaml
+  - ../monitoring/policies.yaml
+  - players.yaml
+  - web.yaml
+  - cdn.yaml
+images:   # the node + the game's rules module (Dockerfile.rules)
+  - { name: dgs-zone-node, newTag: survival }
+  - { name: dgs-validador-node, newTag: survival }
+patches:
+  # Node authentication: the same secret on EVERY node (created by deploy.sh).
+  - target: { kind: Deployment, name: "head-server|zone-node|validador|persistence|social|world|login" }
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/envFrom
+        value: [{ secretRef: { name: dgs-cluster } }]
+      # Kubernetes adds WORLD_PORT=tcp://..., PERSISTENCE_PORT=tcp://... for its Services: the very names the
+      # nodes read their ports from, and they came out as port 0.
+      - { op: add, path: /spec/template/spec/enableServiceLinks, value: false }
+  # The sealed UDP plane: who issues the keys (login) and who opens it (zone, validator).
+  - target: { kind: Deployment, name: "zone-node|validador|login" }
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/envFrom/-
+        value: { secretRef: { name: dgs-udp } }
+  # Survival's world: 1000 m chunks and one zone for all of it.
+  - target: { kind: Deployment, name: "head-server|zone-node|validador" }
+    patch: |-
+      - { op: add, path: /spec/template/spec/containers/0/env/-, value: { name: CHUNK_SIZE_X, value: "1000.0" } }
+      - { op: add, path: /spec/template/spec/containers/0/env/-, value: { name: CHUNK_SIZE_Y, value: "1000.0" } }
+      - { op: add, path: /spec/template/spec/containers/0/env/-, value: { name: CHUNK_SIZE_Z, value: "1000.0" } }
+      - { op: add, path: /spec/template/spec/containers/0/env/-, value: { name: GAME_MODULE_SO, value: /usr/local/lib/libharuka_rules.so } }
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: { name: zone-node, namespace: dgs }
+      spec:
+        strategy: { type: Recreate }
+        template:
+          spec:
+            containers:
+              - name: zone-node
+                env:
+                  - { name: CHUNK_X_MIN, value: "-1000000" }
+                  - { name: CHUNK_X_MAX, value: "1000000" }
+                  - { name: CHUNK_Y_MIN, value: "-1000000" }
+                  - { name: CHUNK_Y_MAX, value: "1000000" }
+                  - { name: CHUNK_Z_MIN, value: "-1000000" }
+                  - { name: CHUNK_Z_MAX, value: "1000000" }
+                  # What the head tells players: the machine, not the pod.
+                  - { name: MY_POD_IP, value: 192.168.0.22, valueFrom: null }
+                  # Told to players as "zone-1.florem.net,192.168.0.22": the name, the IP if DNS fails.
+                  - { name: ZONE_PUBLIC_HOST, value: zone-1.florem.net }
+  # Zones this head creates are announced as zone-N.florem.net (+ their IP as the fallback).
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: { name: head-server, namespace: dgs }
+      spec:
+        template:
+          spec:
+            containers:
+              - name: head-server
+                env:
+                  - { name: DGS_PUBLIC_DOMAIN, value: florem.net }
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: { name: world, namespace: dgs }
+      spec:
+        template:
+          spec:
+            containers:
+              - name: world
+                env:
+                  # std::hash("Earth"): what the engine uses for a planet whose scene gives no seed, as
+                  # Survival's. Another number here regenerates the planet of everybody who connects.
+                  - { name: WORLD_SEED, value: "2073197639" }
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: { name: login, namespace: dgs }
+      spec:
+        template:
+          spec:
+            containers:
+              - name: login
+                env:
+                  - { name: SOCIAL_PUBLIC_HOST, value: "social.florem.net,192.168.0.22" }   # name, then IP if DNS fails
+                  - { name: WORLD_PUBLIC_HOST, value: "world.florem.net,192.168.0.22" }
+                  - { name: WEB_ORIGINS, value: "https://florem.net,https://192.168.0.22" }   # the web signs in here from the browser
+                  - { name: LOGIN_OPEN_REGISTRATION, value: "1" }   # the launcher creates accounts
+  # Start order, for when the whole machine starts at once: these look for the next one only when THEY start.
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: { name: persistence, namespace: dgs }
+      spec:
+        template:
+          spec:
+            initContainers:
+              - name: wait-mongodb
+                image: busybox:1.36
+                command: [sh, -c, "until nc -z mongodb 27017; do echo waiting for mongodb; sleep 2; done"]
+                securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, runAsNonRoot: true, capabilities: { drop: [ALL] } }
+                resources: { requests: { cpu: 10m, memory: 16Mi }, limits: { cpu: 100m, memory: 32Mi } }
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: { name: social, namespace: dgs }
+      spec:
+        template:
+          spec:
+            initContainers:
+              - name: wait-persistence
+                image: busybox:1.36
+                command: [sh, -c, "until nc -z persistence 24429; do echo waiting for persistence; sleep 2; done"]
+                securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, runAsNonRoot: true, capabilities: { drop: [ALL] } }
+                resources: { requests: { cpu: 10m, memory: 16Mi }, limits: { cpu: 100m, memory: 32Mi } }
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: { name: validador, namespace: dgs }
+      spec:
+        template:
+          spec:
+            initContainers:
+              - name: wait-persistence
+                image: busybox:1.36
+                command: [sh, -c, "until nc -z persistence 24429; do echo waiting for persistence; sleep 2; done"]
+                securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, runAsNonRoot: true, capabilities: { drop: [ALL] } }
+                resources: { requests: { cpu: 10m, memory: 16Mi }, limits: { cpu: 100m, memory: 32Mi } }
+  # Players dial the address, and clients check it.
+  - target: { kind: Certificate, name: "(head-server|social|world|login)-tls" }
+    patch: |-
+      - { op: add, path: /spec/ipAddresses, value: [192.168.0.22] }
+  # ...by NAME too (florem.net, resolved by the mini PC's dnsmasq): each node only its own name, so one
+  # node's certificate cannot answer for another (tlsExpectPeer).
+  - target: { kind: Certificate, name: head-server-tls }
+    patch: |-
+      - { op: add, path: /spec/dnsNames/-, value: head.florem.net }
+  - target: { kind: Certificate, name: social-tls }
+    patch: |-
+      - { op: add, path: /spec/dnsNames/-, value: social.florem.net }
+  - target: { kind: Certificate, name: world-tls }
+    patch: |-
+      - { op: add, path: /spec/dnsNames/-, value: world.florem.net }
+  - target: { kind: Certificate, name: login-tls }
+    patch: |-
+      - { op: add, path: /spec/dnsNames/-, value: login.florem.net }
+  # login_node reads its certificate once, at start: 24 h would leave it expired. Restart it every few months.
+  - target: { kind: Certificate, name: login-tls }
+    patch: |-
+      - { op: replace, path: /spec/duration, value: 4320h }
+      - { op: replace, path: /spec/renewBefore, value: 2160h }

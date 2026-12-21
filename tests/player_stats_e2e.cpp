@@ -8,6 +8,7 @@
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 #include "include/dgs/network.h"
 #include "include/dgs/packet.h"
+#include "include/dgs/item_tally.h"
 #include "include/dgs/player_stats.h"
 
 #include <bsoncxx/builder/basic/document.hpp>
@@ -147,6 +148,24 @@ static double walk(DGS::UDPSocket& udp, uint32_t uuid, double x, int ms)
     return x;
 }
 
+/// Says that `uuid` got `n` of something; `number` is the message's.
+static void obtain(DGS::UDPSocket& udp, uint32_t uuid, uint32_t number, uint16_t n, const std::string& kind)
+{
+    DGS::ActionRequest a{};
+    a.requestId = number; a.actor = uuid; a.action = DGS::ACTION_OBTAIN;
+    std::memcpy(a.data, &number, 4); std::memcpy(a.data + 4, &n, 2); std::memcpy(a.data + 6, kind.data(), kind.size());
+    a.dataSize = (uint16_t)(6 + kind.size());
+    DGS::Packet p; p.pack(a);
+    udp.send("127.0.0.1", kZoneUdp, p.getRawData(), p.getSize());
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+}
+static int64_t obtained(mongocxx::client& m, const char* kind)
+{
+    using bsoncxx::builder::basic::kvp; using bsoncxx::builder::basic::make_document;
+    auto d = m[kTestDb]["items_obtained"].find_one(make_document(kvp("_id", kind)));
+    return d ? d->view()["n"].get_int64().value : 0;
+}
+
 struct Row { bool found = false; double playMs = 0, distanceM = 0; int64_t first = 0, last = 0; };
 static Row rowOf(mongocxx::client& m, uint32_t uuid)
 {
@@ -202,8 +221,13 @@ int main(int argc, char** argv)
     std::this_thread::sleep_for(std::chrono::milliseconds(1000));
     double x = walk(udp, 7001, 100.0, 3000);
     walk(udp, 7002, 100.0, 500);
+    obtain(udp, 7001, 1, 5, "wood"); obtain(udp, 7001, 1, 5, "wood");   // the second is the same message, repeated
+    obtain(udp, 7002, 1, 7, "wood"); obtain(udp, 7001, 2, 1, "axe");
+    obtain(udp, 7001, 3, 60000, "gold"); obtain(udp, 7001, 4, 1, "$where"); obtain(udp, 7001, 5, 1, std::string(60, 'x'));
     std::this_thread::sleep_for(std::chrono::milliseconds(900));
     stop(z);
+    check(obtained(mongo, "wood") == 12 && obtained(mongo, "axe") == 1, "what two players obtain adds up, and a repeated message counts once");
+    check(mongo[kTestDb]["items_obtained"].count_documents({}) == 2, "absurd amounts and names are not counted");
     const Row a = rowOf(mongo, 7001), other = rowOf(mongo, 7002);
     std::printf("    zone A: %.0f ms, %.2f m\n", a.playMs, a.distanceM);
     check(a.found && a.playMs > 2500 && a.playMs < 4000, "about 3 s of play");
