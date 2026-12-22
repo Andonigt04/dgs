@@ -435,12 +435,41 @@ int main(int argc, char** argv)
     g_done = true; kill(zone, SIGTERM); waitpid(zone, &st, 0);
     head3.join();
 
+    // ══ R. EL VALIDADOR SE REINICIA (un rollout de k8s) ═════════════════════════════════════════
+    // Lo que pasó en el mini PC el 22-12: el validador cambió de pod, la zona se quedó con el socket muerto y TODA
+    // acción acababa en "no se pudo enviar", sin respuesta al jugador, hasta reiniciar la zona.
+    g_done = false;
+    std::atomic<bool> ready4{false};
+    std::thread head4(fakeHead, std::ref(ready4));
+    while (!ready4) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    val  = spawnValidator(valBin, soPath, nullptr);
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    zone = spawnZone(zoneBin);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    kill(val, SIGTERM); waitpid(val, &st, 0);                   // se va...
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    const uint32_t reqDead = askAction(player, 4242, verb, 0, 750.0f);
+    const int vDead = waitVerdict(player, reqDead, 1500);
+    std::printf("    validador caido -> veredicto %d (antes: ninguno)\n", vDead);
+    check(vDead == 0, "R · con el validador caido, quien pide oye NO (no se queda sin respuesta)");
+    val = spawnValidator(valBin, soPath, nullptr);             // ...y vuelve, en el mismo puerto
+    std::this_thread::sleep_for(std::chrono::milliseconds(3500));   // VALIDATOR_RETRY_MS (2 s) + conexion
+    const uint32_t reqBack = askAction(player, 4242, verb, 0, 800.0f);
+    const int vBack = waitVerdict(player, reqBack, 2000);
+    std::printf("    validador de vuelta -> veredicto %d\n", vBack);
+    check(vBack == 1, "R · y cuando vuelve, la zona se reconecta SOLA y la siguiente accion se acepta");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1000));   // ZONE_STATS_MS (300): que llegue a contarse (H)
+    g_done = true; kill(zone, SIGTERM); kill(val, SIGTERM);
+    waitpid(zone, &st, 0); waitpid(val, &st, 0);
+    head4.join();
+
     // ══ H. LAS ESTADISTICAS ═════════════════════════════════════════════════════════════════════
     // UNA pieza colocada y UNA destruida en toda la prueba: ni MOVE, ni los 80 registros de cavar, ni
     // lo rechazado (B), ni lo que no tuvo a quien preguntar (C) cuentan como construir.
     stopPers = true; pers.join();
     std::printf("    stats: %d colocadas, %d destruidas\n", g_statPlaced.load(), g_statRemoved.load());
-    check(g_statPlaced == (verb == DGS::ACTION_PLACE ? 1 : 0) && g_statRemoved == 1 && g_statStrangers == 0,
+    // (la de A y la de R tras volver el validador)
+    check(g_statPlaced == (verb == DGS::ACTION_PLACE ? 2 : 0) && g_statRemoved == 1 && g_statStrangers == 0,
           "H · solo cuenta lo ACEPTADO, una vez, y a quien lo hizo");
 
     std::printf("\n%d/%d comprobaciones\n", g_pass, g_pass + g_fail);

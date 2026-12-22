@@ -1,5 +1,6 @@
 #include "include/dgs/host.h"
 #include "include/dgs/client.h"
+#include "include/dgs/zone_field_wire.h"
 #include "include/dgs/os_socket.h"   // + TCP_INFO en Linux: el RTT que mide el kernel (ver Client::stats)
 
 #include <chrono>
@@ -485,6 +486,14 @@ namespace DGS
         return m_soundPoints;
     }
 
+    std::vector<std::vector<uint8_t>> Client::takeFieldState()
+    {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        std::vector<std::vector<uint8_t>> out;
+        out.swap(m_fieldState);
+        return out;
+    }
+
     std::vector<uint32_t> Client::pollGone()
     {
         std::lock_guard<std::mutex> lk(m_mtx);
@@ -676,6 +685,16 @@ namespace DGS
                             ++m_stats.zoneRttSamples;
                             break;
                         }
+                    break;
+                }
+                case PKT_FIELD_STATE:
+                {
+                    std::vector<uint8_t> blob;
+                    if (unpackFieldState(p, blob))
+                    {
+                        if (m_fieldState.size() >= 4096) m_fieldState.erase(m_fieldState.begin());   // nobody takes them
+                        m_fieldState.push_back(std::move(blob));
+                    }
                     break;
                 }
                 case PKT_SOUND_POINTS:

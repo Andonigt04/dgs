@@ -8,6 +8,7 @@
 #include "include/dgs/auth.h"
 #include "include/dgs/game_module.h"
 #include "include/dgs/perception.h"
+#include "include/dgs/zone_field_wire.h"
 #include "include/dgs/group.h"
 #include "include/dgs/metrics.h"
 
@@ -59,6 +60,9 @@ static DGS::ZoneHandle        z_zone  = nullptr;   // zone created by the module
 // perception but no `step` still gets its zone created — it just does not simulate.
 static const DGS::PerceptionModule* z_perc = nullptr;
 static std::atomic<bool>     z_susPerc{false};   // crashed once → radius only from then on
+// OPTIONAL field (zone_field.h): world state the module simulates as a whole and sends to each player. Null = none.
+static const DGS::ZoneField* z_field = nullptr;
+static std::atomic<bool>     z_susField{false};  // crashed once → no field from then on
 
 static volatile int g_draining = 0;   // §3.9: while DRAINING we claim no new ownership (we are retiring)
 
@@ -100,10 +104,13 @@ static void z_installCrashGuard()
 // Loads the module and creates the zone. Returns true if a usable `step` is available.
 static void loadZoneModule()
 {
-    // Read-only world: chunk size in the host's units (coordinates arrive de-quantised by the host).
-    float km = (float)std::atof(DGS::envOr("DGS_CHUNK_KM", "1.0"));
+    // Read-only world: chunk size in the host's units, THE SAME `CHUNK_SIZE_*` this node de-quantises with (and the
+    // validator gives its module). It used to read `DGS_CHUNK_KM` (default 1.0), which no deployment sets: with
+    // 1000 m chunks the module put every entity `chunk * 1 + pos` from the planet's centre in `step`.
     z_wq = DGS::WorldQuery{};
-    z_wq.chunkSizeX = km; z_wq.chunkSizeY = km; z_wq.chunkSizeZ = km;
+    z_wq.chunkSizeX = (float)std::atof(DGS::envOr("CHUNK_SIZE_X", "1.0"));
+    z_wq.chunkSizeY = (float)std::atof(DGS::envOr("CHUNK_SIZE_Y", "1.0"));
+    z_wq.chunkSizeZ = (float)std::atof(DGS::envOr("CHUNK_SIZE_Z", "1.0"));
 
     const char* so = DGS::envOr("GAME_MODULE_SO", "libharuka_rules.so");
     void* h = dlopen(so, RTLD_NOW);
@@ -126,6 +133,12 @@ static void loadZoneModule()
         else std::cout << "[ZoneNode] perception table invalid / ABI != " << DGS::PERCEPTION_ABI
                        << " -> radius only" << std::endl;
     }
+    if (auto fe = (const DGS::ZoneField* (*)())dlsym(h, "dgs_game_field_v1"))
+    {
+        const DGS::ZoneField* zf = fe();
+        if (zf && zf->abiVersion == DGS::ZONE_FIELD_ABI && zf->stepField && zf->fieldFor && zf->fieldAction) z_field = zf;
+        else std::cout << "[ZoneNode] field table invalid / ABI != " << DGS::ZONE_FIELD_ABI << " -> no field" << std::endl;
+    }
     if (!z_mod->step && !z_perc)
     {
         std::cout << "[ZoneNode] module has neither `step` nor perception -> nothing to do with it" << std::endl;
@@ -140,7 +153,8 @@ static void loadZoneModule()
     std::cout << "[ZoneNode] rules module '" << (z_mod->name ? z_mod->name : "?")
               << "' ABI=" << z_mod->abiVersion
               << (z_mod->step ? " -> zone simulation active" : " -> no `step`, no simulation")
-              << (z_perc ? " · perception rule active" : " · radius only") << std::endl;
+              << (z_perc ? " · perception rule active" : " · radius only")
+              << (z_field ? " · field active" : "") << std::endl;
 }
 
 float getRAM()
@@ -476,6 +490,93 @@ static int perceiveGuarded(const DGS::PerceiveEntity& o, const DGS::PerceiveEnti
     return ok;
 }
 
+// The field's calls, behind the same crash guard: a crash turns the field off for good (entities go on).
+static void stepFieldGuarded(uint64_t nowMs)
+{
+    if (!z_field || !z_zone || z_susField.load()) return;
+    if (sigsetjmp(z_sigJmp, 1) == 0)
+    {
+        z_inModule = 1;
+        z_field->stepField(z_zone, &z_wq, nowMs);
+        z_inModule = 0;
+    }
+    else
+    {
+        z_inModule = 0;
+        z_susField.store(true);
+        std::cout << "[ZoneNode] CRASH in the module during stepField -> no field from now on" << std::endl;
+    }
+}
+
+// A player on a new endpoint: the module starts its field over (optional in the table).
+static void fieldJoinedGuarded(uint32_t player)
+{
+    if (!z_field || !z_field->playerJoined || !z_zone || z_susField.load()) return;
+    if (sigsetjmp(z_sigJmp, 1) == 0)
+    {
+        z_inModule = 1;
+        z_field->playerJoined(z_zone, player);
+        z_inModule = 0;
+    }
+    else
+    {
+        z_inModule = 0;
+        z_susField.store(true);
+        std::cout << "[ZoneNode] CRASH in the module during playerJoined -> no field from now on" << std::endl;
+    }
+}
+
+// An ACTION_INTERACT the validator accepted, applied by the zone's own module.
+static int fieldActionGuarded(uint32_t actor, const double at[3], const uint8_t* payload, uint16_t n)
+{
+    if (!z_field || !z_zone || z_susField.load()) return 0;
+    int ok = 0;
+    if (sigsetjmp(z_sigJmp, 1) == 0)
+    {
+        z_inModule = 1;
+        ok = z_field->fieldAction(z_zone, actor, at, payload, n, &z_wq);
+        z_inModule = 0;
+    }
+    else
+    {
+        z_inModule = 0;
+        z_susField.store(true);
+        std::cout << "[ZoneNode] CRASH in the module during fieldAction -> no field from now on" << std::endl;
+    }
+    return ok;
+}
+
+// Up to MAX_FIELD_PER_PLAYER_TICK datagrams of the field for one player, each sealed for it like any other packet.
+static void sendFieldTo(DGS::UDPSocket& udp, const std::string& addr, int port, uint32_t player)
+{
+    if (!z_field || !z_zone || z_susField.load()) return;
+    uint8_t buf[DGS::MAX_FIELD_BYTES];
+    for (int k = 0; k < DGS::MAX_FIELD_PER_PLAYER_TICK; ++k)
+    {
+        size_t n = 0;
+        if (sigsetjmp(z_sigJmp, 1) == 0)
+        {
+            z_inModule = 1;
+            n = z_field->fieldFor(z_zone, player, buf, sizeof(buf));
+            z_inModule = 0;
+        }
+        else
+        {
+            z_inModule = 0;
+            z_susField.store(true);
+            std::cout << "[ZoneNode] CRASH in the module during fieldFor -> no field from now on" << std::endl;
+            return;
+        }
+        if (n == 0 || n > sizeof(buf)) return;
+        DGS::Packet p;
+        DGS::packFieldState(p, buf, (uint16_t)n);
+        std::vector<uint8_t> wire;
+        DGS::sealForUdp(p.getRawData(), p.getSize(), wire);
+        udp.sendRaw(addr, port, wire.data(), wire.size());
+        g_bytesTx += wire.size();
+    }
+}
+
 static DGS::PerceptionConfig perceptionConfigFromEnv()
 {
     DGS::PerceptionConfig c;
@@ -794,6 +895,15 @@ int main()
         return false;
     };
     bool validated = connectToValidator();
+    // THE CONNECTION IS GONE (the validator closed it, or a send failed): say so, and let the spaced reconnect below
+    // take over. Before, only an UNANSWERED validation noticed; a validator that restarted (a k8s rollout) left the zone
+    // holding a dead socket, and every action ended as "could not send" until the zone itself restarted.
+    auto validatorLost = [&](const char* why) {
+        if (!validated) return;
+        validated = false;
+        std::cout << "[ZoneNode] P2: lost the Validator (" << why << ") -> reconnecting, next attempt in "
+                  << validatorRetryMs << " ms" << std::endl;
+    };
 
     // ---- P7 (§3.7): the ZONE subscribes to the social node. The zone NEVER decides account matters:
     // it applies what the social node tells it (bans/permissions → banned players are blocked at entry).
@@ -1332,7 +1442,8 @@ int main()
                     a.action != DGS::ACTION_SPLIT &&
                     a.action != DGS::ACTION_CONTROL &&
                     a.action != DGS::ACTION_RELEASE &&
-                    a.action != DGS::ACTION_APPEND)
+                    a.action != DGS::ACTION_APPEND &&
+                    a.action != DGS::ACTION_INTERACT)
                 {
                     std::cout << "[ZoneNode] ACCION RECHAZADA: verbo " << a.action << " desconocido"
                               << std::endl;
@@ -1340,7 +1451,10 @@ int main()
                 }
                 // DROP y PLACE CREAN; REMOVE y MOVE operan sobre algo que ya existe.
                 const bool append  = (a.action == DGS::ACTION_APPEND);
-                const bool creates = append || (a.action == DGS::ACTION_PLACE || a.action == DGS::ACTION_DROP);
+                // INTERACT creates NOTHING, but its proposal is built like a creation (from the request's point and
+                // payload): accepted, it goes to the module's field (`ZoneField::fieldAction`), not to `entities`.
+                const bool interact = (a.action == DGS::ACTION_INTERACT);
+                const bool creates = append || interact || (a.action == DGS::ACTION_PLACE || a.action == DGS::ACTION_DROP);
 
                 // ⚠️ SOBRE ALGO QUE EXISTE Y QUE ES DEL MUNDO. REMOVE y MOVE llevan un uuid elegido
                 // por quien pide —no hay otra forma de decir cual—, asi que el servidor comprueba
@@ -1489,6 +1603,7 @@ int main()
                 if (a.dataSize) std::memcpy(prop.data, a.data, a.dataSize);
                 }
 
+                if (interact) prop.uuid = 0;   // never an object
                 if (append)
                 {
                     prop.uuid = 0;   // not an object yet: its log is chosen when it is accepted
@@ -1562,7 +1677,9 @@ int main()
                 req.dtSeconds  = 0.0f;
 
                 DGS::Packet pReq; pReq.pack(req);
-                if (tcp_validator.send(tcp_validator.getSocketFD(), pReq.getRawData(), pReq.getSize()))
+                // With the connection known lost it is not even tried: an action FAILS CLOSED (phase C of
+                // place_action_e2e), and a first write to a dead socket can still "succeed" and then wait for nothing.
+                if (validated && tcp_validator.send(tcp_validator.getSocketFD(), pReq.getRawData(), pReq.getSize()))
                 {
                     g_bytesTx += pReq.getSize();
                     PendingValidation pv{};
@@ -1584,6 +1701,15 @@ int main()
                     std::cout << "[ZoneNode] ACCION RECHAZADA: no se pudo enviar al validador"
                               << std::endl;
                     statRejected++;
+                    validatorLost("a send failed");
+                    // The one who asked hears NO: a request with no answer at all looks like a lost packet forever.
+                    DGS::ActionAck ack{};
+                    ack.requestId = a.requestId; ack.action = a.action; ack.accepted = 0;
+                    DGS::Packet pAck; pAck.pack(ack);
+                    std::vector<uint8_t> sealedAck;
+                    DGS::sealForUdp(pAck.getRawData(), pAck.getSize(), sealedAck);
+                    udp_zone_node.sendRaw(clientAddr, clientPort, sealedAck.data(), sealedAck.size());
+                    g_bytesTx += DGS::udpWireSize(pAck.getSize());
                 }
                 continue;
             }
@@ -1689,8 +1815,13 @@ int main()
                         if (!have) { statRejected++; continue; }
                     }
                 }
-                const bool isNewPlayer = clientMap.count(e.uuid) == 0;
+                const auto known = clientMap.find(e.uuid);
+                const bool isNewPlayer = known == clientMap.end();
+                // A NEW endpoint (first contact, or the same player reconnecting from another port): the field it was
+                // sent went to a client that is gone, so the module starts it over (zone_field.h, playerJoined).
+                const bool newEndpoint = isNewPlayer || known->second.first != clientAddr || known->second.second != clientPort;
                 clientMap[e.uuid] = { clientAddr, clientPort };
+                if (newEndpoint) fieldJoinedGuarded(e.uuid);
                 if (isNewPlayer)
                     std::cout << "[ZoneNode] player 0x" << std::hex << e.uuid << std::dec
                               << " registered (" << clientAddr << ":" << clientPort << ")" << std::endl;
@@ -1755,6 +1886,7 @@ int main()
                             lastReqMs[e.uuid] = now;
                             statSent++;
                         }
+                        else validatorLost("a send failed");
                     }
                 }
 
@@ -1827,7 +1959,8 @@ int main()
                      ? tcp_validator.receive(tcp_validator.getSocketFD(), ackBuf, sizeof(ackBuf))
                      : -1;
             if (av > 0) g_bytesRx += (uint64_t)av;
-            if (av <= 0) break;
+            if (av == 0) { validatorLost("it closed the connection"); break; }   // readable + 0 bytes = closed
+            if (av < 0) break;
             if (std::chrono::steady_clock::now() > valDrainUntil) valMsgs = 1023;   // last one this tick
             {
                 ackP.setBuffer(ackBuf, av);
@@ -1918,6 +2051,15 @@ int main()
                                 if (it2Other) g_joints.split(appliedEntity.uuid, it2Other);
                                 else          g_joints.removeAll(appliedEntity.uuid);
                                 std::cout << "[ZoneNode] ACCION ACEPTADA: SPLIT " << appliedEntity.uuid << std::endl;
+                            }
+                            else if (it2Apply && it2Action == DGS::ACTION_INTERACT)
+                            {
+                                const double at[3] = { appliedEntity.chunkX * (double)csX + appliedEntity.pos[0],
+                                                       appliedEntity.chunkY * (double)csY + appliedEntity.pos[1],
+                                                       appliedEntity.chunkZ * (double)csZ + appliedEntity.pos[2] };
+                                const int ok = fieldActionGuarded(it2Actor, at, appliedEntity.data, appliedEntity.dataSize);
+                                std::cout << "[ZoneNode] ACCION ACEPTADA: INTERACT de " << it2Actor
+                                          << (ok ? " -> aplicada al campo" : " -> el campo no la aplica") << std::endl;
                             }
                             else if (it2Apply)
                             {
@@ -2010,7 +2152,7 @@ int main()
                     std::memcpy(req.entity.data + sizeof(hdr), e.data, n);
                     req.entity.dataSize = (uint16_t)(sizeof(hdr) + n);
                     DGS::Packet pReq; pReq.pack(req);
-                    if (!tcp_validator.send(tcp_validator.getSocketFD(), pReq.getRawData(), pReq.getSize())) break;
+                    if (!tcp_validator.send(tcp_validator.getSocketFD(), pReq.getRawData(), pReq.getSize())) { validatorLost("a send failed"); break; }
                     g_bytesTx += pReq.getSize();
                     toldValidator.insert(e.uuid);
                     if (++told >= 256) break;
@@ -2590,6 +2732,8 @@ int main()
                         break;
                     }
                 }
+                // The field, once per tick, after the entities (the module has just seen where each player is).
+                stepFieldGuarded(now);
             }
         }
 
@@ -2671,6 +2815,7 @@ int main()
             for (const auto& [uuid, endpoint] : clientMap)
             {
                 if ((int)(idx++ % (size_t)slices) != slice) continue;   // this client's slice is another tick
+                sendFieldTo(udp_zone_node, endpoint.first, endpoint.second, uuid);   // its ground, whatever it sees
                 if (perceiving)
                 {
                     // With a perception rule each player gets what their character perceives (perception.h).

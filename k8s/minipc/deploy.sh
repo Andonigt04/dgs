@@ -7,12 +7,13 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); DGS=$(cd "$HERE/../.." && pwd); API=${API:-$DGS/../survival-api}; WEB=${WEB:-$DGS/../florem}
 HOST=${HOST:-192.168.0.22}; STORE=${STORE:-/mnt/ssd/containers}
 RULES=${RULES:-$DGS/../Survival/build/libharuka_rules.so}
+MATERIALS=${MATERIALS:-$DGS/../Survival/assets/data/materials.json}   # the game's table, next to its rules
 at() { local u=$1; shift; ssh -C -o BatchMode=yes -o IdentitiesOnly=yes -o ServerAliveInterval=15 -i ~/.ssh/minipc_"$u" "$u@$HOST" "$@"; }
 P() { TMPDIR=$STORE/tmp taskset -c 0-5 nice -n 10 podman --root "$STORE/root" "$@"; }
 NODES="head-server zone-node validador-node persistence-node social-node world-node login-node"
 
 rules() {   # the game's rules module on top of the zone and the validator
-    local c; c=$(mktemp -d "$STORE/tmp/rules.XXXX"); cp "$RULES" "$c/"
+    local c; c=$(mktemp -d "$STORE/tmp/rules.XXXX"); cp "$RULES" "$c/"; cp "$MATERIALS" "$c/materials.json"
     for x in "zone-node zone_node" "validador-node validador_node"; do set -- $x
         P build --format docker -f "$HERE/Dockerfile.rules" --build-arg NODE=localhost/dgs-$1:latest --build-arg BIN=$2 -t dgs-$1:survival "$c"
     done

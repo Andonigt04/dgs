@@ -163,6 +163,7 @@ namespace DGS
         PKT_PLAYER_PROFILE  = 44,
         // HOW MANY OF A THING the world has obtained (zone -> persistence): an increment (item_tally.h).
         PKT_ITEM_TALLY      = 45,
+        PKT_FIELD_STATE     = 46,  // zone → player: one datagram of a field's state (zone_field.h, opaque to the DGS)
 
         PKT_DISCONNECT      = 255
     };
@@ -429,6 +430,9 @@ namespace DGS
     enum ActionKind : uint16_t
     {
         ACTION_REMOVE = 2,  ///< ACT_DESTROY: destruir el objeto `target`
+        /// ACT_INTERACT: usar algo / actuar sobre el mundo sin crear un objeto (prender fuego al suelo). Lo juzga el
+        /// validador; aceptado, la zona se lo pasa a su módulo (`ZoneField::fieldAction`, zone_field.h).
+        ACTION_INTERACT = 4,
         ACTION_PLACE  = 5,  ///< ACT_PLACE:   crear un objeto del mundo en `pos` (que, en `data`)
         ACTION_MOVE   = 6,  ///< ACT_MOVE:    mover el objeto `target` a `pos` (arrastrar, no andar)
         /// ACT_DROP: un objeto SALE de un inventario y se convierte en objeto del mundo. Es lo que

@@ -118,6 +118,9 @@ namespace DGS
         /// PERCEPTION (perception.h). What the character only HEARS: anonymous points (cell centre +
         /// loudness), the latest whole set — no uuid, no type, by design. Empty = silence.
         std::vector<SoundPoint>     soundPoints();
+        /// FIELD (zone_field.h): the datagrams of the world's state the zone sent since the last call, in order of
+        /// arrival, for the game to apply. Opaque to the DGS. Bounded: if nobody takes them, the oldest go.
+        std::vector<std::vector<uint8_t>> takeFieldState();
         /// Uuids the zone stopped sending because this character no longer perceives them: remove
         /// them NOW (waiting for them to expire leaves them frozen where they were last seen).
         std::vector<uint32_t>       pollGone();
@@ -293,6 +296,7 @@ namespace DGS
         std::vector<Packet>         m_incomingSocial;
         std::atomic<uint32_t>       m_socialReqId{0};
         std::vector<SoundPoint>     m_soundPoints;
+        std::vector<std::vector<uint8_t>> m_fieldState;
         std::vector<uint32_t>       m_gone;
 
         // ONE READER PER SOCKET: `recvLoop` owns the descriptor and hands the zone response over through

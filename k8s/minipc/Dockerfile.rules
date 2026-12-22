@@ -10,6 +10,10 @@ COPY --from=node /usr/local/bin/ /usr/local/bin/
 COPY --from=node /usr/lib/x86_64-linux-gnu/libssl.so.3 /usr/lib/x86_64-linux-gnu/libcrypto.so.3 /usr/local/lib/
 ENV LD_LIBRARY_PATH=/usr/local/lib
 COPY libharuka_rules.so /usr/local/lib/libharuka_rules.so
+# The game's materials table, THE SAME file the game ships (its fingerprint travels in every field datagram and the
+# client refuses another one): with it the zone simulates the ground field (snow, fire, sand...) and sends it out.
+COPY materials.json /usr/local/share/haruka/materials.json
+ENV HARUKA_RULES_MATERIALS=/usr/local/share/haruka/materials.json
 WORKDIR /var/lib/dgs
 USER 10001:10001
 ARG BIN
